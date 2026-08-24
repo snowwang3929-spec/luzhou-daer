@@ -223,21 +223,16 @@ class GameUI:
                      font=("微软雅黑", 9)).pack(anchor="w", padx=6)
 
     def _draw_card_shape(self, canvas, x, y, w, h, card, tag=None, partial=False, small=False):
-        """绘制一张长条形字牌. 字居中偏上, 无'大/小'标记"""
+        """绘制一张长条形字牌. 字在上部, 底部留白. 叠牌时通过 offset 露出下方牌的字"""
         canvas.create_rectangle(x, y, x + w, y + h, fill="white",
                                 outline="#444", width=2, tags=tag)
-        if partial:
-            big_color = "#c0392b" if card.is_red else "#1a1a1a"
-            canvas.create_text(x + w / 2, y + h / 2, text=card.char,
-                               fill=big_color, font=("微软雅黑", 12, "bold"))
-            return
         big_color = "#c0392b" if card.is_red else "#1a1a1a"
         font_size = 16 if small else 26
-        # 字偏上放
-        text_y = y + h * 0.32
+        # 字偏上放(顶部约 20%)
+        text_y = y + h * 0.2
         canvas.create_text(x + w / 2, text_y, text=card.char,
                            fill=big_color, font=("微软雅黑", font_size, "bold"))
-        # 底部小数字
+        # 底部小数字(叠牌时会被上方牌盖住, 单张时可见)
         canvas.create_text(x + w / 2, y + h - 8, text=str(card.value),
                            fill="#aaa", font=("微软雅黑", 6 if small else 7))
 
@@ -264,13 +259,26 @@ class GameUI:
 
         card_w, card_h = 44, 94
         gap = 3
+        offset = 34  # 叠牌时每张牌往下错开量, 恰好露出下面牌的字
 
         groups = self._stack_groups if self._stack_groups else [[c] for c in self._hand_cards]
+
+        # 计算每组的高度(用最大组决定行高)
+        def group_height(g):
+            return card_h + (len(g) - 1) * offset if len(g) > 1 else card_h
 
         per_row = 16
         group_count = len(groups)
         rows = (group_count + per_row - 1) // per_row if group_count > 0 else 1
-        canvas_h = rows * (card_h + 26) + 10
+
+        # 每行的行高 = 该行最大组高 + 边距
+        row_heights = []
+        for r in range(rows):
+            row_groups = groups[r * per_row: (r + 1) * per_row]
+            if row_groups:
+                row_heights.append(max(group_height(g) for g in row_groups) + 26)
+        canvas_h = sum(row_heights) + 10
+
         canvas = tk.Canvas(self.frame_p1, bg="#1a5c2a", height=canvas_h,
                            highlightthickness=0)
         canvas.pack(fill="x", padx=4, pady=4)
@@ -281,7 +289,7 @@ class GameUI:
             row = gi // per_row
             col = gi % per_row
             x0 = 8 + col * (card_w + gap)
-            y_base = 12 + row * (card_h + 26)
+            y_base = 12 + sum(row_heights[:row])
 
             if len(g) == 1:
                 card = g[0]
@@ -291,7 +299,7 @@ class GameUI:
                 self._draw_card_shape(canvas, x0, y0, card_w, card_h, card, tag=tag)
                 canvas.create_text(x0 + card_w / 2, y0 + card_h - 7,
                                    text=str(idx + 1), fill="#999", font=("微软雅黑", 6))
-                # 拖拽绑定: press 不重绘, release 才处理
+                # 拖拽绑定
                 canvas.tag_bind(tag, "<ButtonPress-1>",
                                 lambda e, i=idx: self._on_card_press(e, i))
                 canvas.tag_bind(tag, "<B1-Motion>",
@@ -299,15 +307,16 @@ class GameUI:
                 canvas.tag_bind(tag, "<ButtonRelease-1>",
                                 lambda e, i=idx: self._on_card_release(e, i))
             else:
-                head = 18
+                # 叠牌组: 下面牌(最先叠的)在底层, 上面牌(后叠的)在上层且往下错开
+                # 这样从下往上每张牌都能露出自己顶部的字
                 tag = f"stack_{gi}"
-                for k, card in enumerate(g):
-                    cy = y_base + k * head
-                    if k == 0:
-                        self._draw_card_shape(canvas, x0, cy, card_w, card_h, card, tag=tag)
-                    else:
-                        self._draw_card_shape(canvas, x0, cy, card_w, head + 6, card,
-                                              tag=tag, partial=True)
+                # 先画最下面的牌(最后叠的), 再往上画, 让每张牌露出顶部字
+                # 注意: 后画的在上层, 所以按 k 从 0 到 len-1 画, 最上面的牌最后画在最上层
+                for k in range(0, len(g)):
+                    card = g[k]
+                    cy = y_base + k * offset
+                    self._draw_card_shape(canvas, x0, cy, card_w, card_h, card, tag=tag)
+                # 点击叠牌组: 展开
                 canvas.tag_bind(tag, "<Button-1>",
                                 lambda e, gg=g: self._expand_stack(gg))
             gi += 1
@@ -376,9 +385,9 @@ class GameUI:
         local_x = event.x_root - cx
         local_y = event.y_root - cy
         card_w, card_h = 44, 94
-        # 显示并移动到鼠标位置
+        # 显示并移动到鼠标位置(字在上部, 与 _draw_card_shape 一致)
         canvas.coords(self._ghost_items[0], local_x, local_y, local_x + card_w, local_y + card_h)
-        canvas.coords(self._ghost_items[1], local_x + card_w / 2, local_y + card_h * 0.32)
+        canvas.coords(self._ghost_items[1], local_x + card_w / 2, local_y + card_h * 0.2)
         canvas.coords(self._ghost_items[2], local_x + card_w / 2, local_y + card_h - 8)
         for item in self._ghost_items:
             canvas.itemconfigure(item, state="normal")
@@ -407,7 +416,7 @@ class GameUI:
             self._finish_wait(("discard", card))
             return
 
-        if abs(dx) < 5 and abs(dy) < 5:
+        if abs(dx) < 8 and abs(dy) < 8:
             # 点击: 选择/交换
             self._clear_ghost()
             if self._selected_card_idx is None or self._selected_card_idx == idx:
@@ -430,6 +439,7 @@ class GameUI:
                 self._draw_hand_area(self.game.players[0])
 
     def _find_card_at(self, root_x, root_y, exclude_idx):
+        """按牌的绘制位置精确查找鼠标下的牌, 排除被拖拽的牌"""
         canvas = self._hand_canvas
         if canvas is None:
             return None
@@ -437,13 +447,48 @@ class GameUI:
         cy = canvas.winfo_rooty()
         local_x = root_x - cx
         local_y = root_y - cy
-        # 扩大查找范围: 靠近牌身就算
-        items = canvas.find_overlapping(local_x - 10, local_y - 10, local_x + 10, local_y + 10)
-        for item in items:
-            tags = canvas.gettags(item)
-            for t in tags:
-                if t.startswith("card_") and t != f"card_{exclude_idx}":
-                    return int(t.split("_")[1])
+
+        card_w, card_h = 44, 94
+        gap = 3
+        offset = 34  # 叠牌错开量
+        per_row = 16
+
+        # 当前分组与绘制位置保持一致
+        groups = self._stack_groups if self._stack_groups else [[c] for c in self._hand_cards]
+        hand = self._hand_cards
+
+        # 计算行高
+        def group_height(g):
+            return card_h + (len(g) - 1) * offset if len(g) > 1 else card_h
+
+        row_heights = []
+        for r in range((len(groups) + per_row - 1) // per_row):
+            rgs = groups[r * per_row: (r + 1) * per_row]
+            if rgs:
+                row_heights.append(max(group_height(g) for g in rgs) + 26)
+
+        for gi, g in enumerate(groups):
+            row = gi // per_row
+            col = gi % per_row
+            x0 = 8 + col * (card_w + gap)
+            y_base = 12 + sum(row_heights[:row])
+            # 该组占的 x 范围
+            if x0 <= local_x <= x0 + card_w:
+                # 命中该组
+                if len(g) == 1:
+                    idx = hand.index(g[0])
+                    if idx != exclude_idx:
+                        return idx
+                else:
+                    # 叠牌组: 找到最上面被点击的那张
+                    # 从上往下找当前 y 命中哪张
+                    for k in range(len(g) - 1, -1, -1):
+                        card_y = y_base + k * offset
+                        if card_y <= local_y <= card_y + card_h:
+                            idx = hand.index(g[k])
+                            if idx != exclude_idx:
+                                return idx
+                            break
         return None
 
     def _stack_card_on(self, src_idx, dst_idx):
