@@ -1,4 +1,7 @@
-# Python 字节码缓存(运行 .py 时自动生成, 不该提交)
+# Python byte-code cache (auto-generated, no need to commit)
 __pycache__/
 *.py[cod]
 *.pyc
+
+# PyCharm local config (machine-specific, no need to commit)
+.idea/
