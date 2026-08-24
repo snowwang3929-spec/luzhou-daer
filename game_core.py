@@ -93,18 +93,12 @@ class GameCore:
         self.start_new_round()
         dealer = self.players[self.dealer_index]
 
+        # ---------- 开局爆牌阶段(打出第一张牌之前) ----------
+        # 规则: 爆牌只能在开局(任何人还没打牌时)进行, 之后不能再爆牌
+        self._opening_baopai_phase()
+
         # ---------- 庄家摸底牌第一张(天胡机会) ----------
         self.log(f"\n[庄家] 玩家 {dealer.player_id} 摸底牌第一张...")
-
-        # 摸底前: 如果听牌, 可以选择爆牌
-        if dealer.is_ready() and not dealer.baopai:
-            if dealer.is_human:
-                if self._ask_baopai(dealer):
-                    self.log(f"  💣 玩家 {dealer.player_id} 爆牌! 之后只能胡或招, 档位+1!")
-            else:
-                if AI.want_baopai(dealer):
-                    dealer.baopai = True
-                    self.log(f"  💣 AI 玩家 {dealer.player_id} 爆牌! 档位+1!")
 
         first_card = self.draw_card(dealer)
         if first_card is None:
@@ -131,20 +125,24 @@ class GameCore:
         # 没有中断, 轮到下家
         return self._continue_loop((self.dealer_index + 1) % 3)
 
+    def _opening_baopai_phase(self):
+        """开局爆牌阶段: 发牌后、任何人打牌前, 听牌的玩家可以爆牌"""
+        self.log("\n[开局爆牌检查]")
+        for p in self.players:
+            if p.is_ready() and not p.baopai:
+                if p.is_human:
+                    if self._ask_baopai(p):
+                        p.baopai = True
+                        self.log(f"  💣 玩家 {p.player_id} 爆牌! 之后只能胡或招, 档位+1!")
+                else:
+                    if AI.want_baopai(p):
+                        p.baopai = True
+                        self.log(f"  💣 AI 玩家 {p.player_id} 爆牌! 档位+1!")
+
     def _continue_loop(self, current_index):
         """主循环主体(从 current_index 开始)"""
         while len(self.bottom_cards) > 0:
             current_player = self.players[current_index]
-
-            # 回合开始: 听牌且未爆牌 → 可爆牌
-            if not current_player.baopai and current_player.is_ready():
-                if current_player.is_human:
-                    if self._ask_baopai(current_player):
-                        self.log(f"  💣 玩家 {current_player.player_id} 爆牌! 只能胡或招, 档位+1!")
-                else:
-                    if AI.want_baopai(current_player):
-                        current_player.baopai = True
-                        self.log(f"  💣 AI 玩家 {current_player.player_id} 爆牌! 档位+1!")
 
             # 1. 摸牌(不加入手牌)
             card = self.draw_card(current_player)

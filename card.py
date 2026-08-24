@@ -1,14 +1,21 @@
 class Card:
     """定义单张字牌的类"""
+    LOWER_CHARS = {1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十'}
+    UPPER_CHARS = {1: '壹', 2: '贰', 3: '叁', 4: '肆', 5: '伍', 6: '陆', 7: '柒', 8: '捌', 9: '玖', 10: '拾'}
+
     def __init__(self, value, is_upper):
         self.value = value
         self.is_upper = is_upper
         self.is_red = value in [2, 7, 10]
 
+    @property
+    def char(self):
+        """牌面汉字(不带颜色标记)"""
+        chars = self.UPPER_CHARS if self.is_upper else self.LOWER_CHARS
+        return chars[self.value]
+
     def __str__(self):
-        lower_chars = {1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十'}
-        upper_chars = {1: '壹', 2: '贰', 3: '叁', 4: '肆', 5: '伍', 6: '陆', 7: '柒', 8: '捌', 9: '玖', 10: '拾'}
-        char = upper_chars[self.value] if self.is_upper else lower_chars[self.value]
+        char = self.char
         color = "🔴" if self.is_red else "⚫"
         return f"{color}{char}"
 
