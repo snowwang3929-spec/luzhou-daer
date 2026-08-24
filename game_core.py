@@ -144,11 +144,15 @@ class GameCore:
         while len(self.bottom_cards) > 0:
             current_player = self.players[current_index]
 
+            # 0. 轮到他之前停顿一下(让玩家看清上一位做了什么)
+            self.pause(0.6)
+
             # 1. 摸牌(不加入手牌)
             card = self.draw_card(current_player)
             if card is None:
                 self.log("底牌摸光, 流局!")
                 break
+            self.pause(0.5)
 
             # 2. 自摸胡检测 (手牌 + 摸的牌)
             ok, xi, live_xi, _ = current_player.check_hu(card)
@@ -342,6 +346,7 @@ class GameCore:
                 continue
             if other.check_zhao(discarded):
                 other.action_zhao(discarded)
+                self.pause(0.5)
                 if other.should_discard_after_zhao():
                     d = self._do_discard(other)  # 人类自选/AI自动
                     if d:
@@ -366,6 +371,7 @@ class GameCore:
                 continue  # 爆牌后不能碰
             if other.check_peng(discarded):
                 other.action_peng(discarded)
+                self.pause(0.5)
                 d = self._do_discard(other)  # 人类自选/AI自动
                 if d:
                     self.log(f"  <- 玩家 {other.player_id} 碰完打出: {d}")
@@ -396,6 +402,7 @@ class GameCore:
 
             if chosen_plan is not None:
                 next_player.action_chi(discarded, chosen_plan)
+                self.pause(0.5)
                 d = self._do_discard(next_player)  # 人类自选/AI自动
                 if d:
                     self.log(f"  <- 玩家 {next_player.player_id} 吃完打出: {d}")
@@ -461,6 +468,11 @@ class GameCore:
             self._log_handler(msg)
         else:
             print(msg)
+
+    def pause(self, seconds):
+        """放慢游戏节奏: GUI 模式下每次动作后停顿, 让玩家看清其他玩家的操作"""
+        if self._log_handler is not None and self.ui is not None:
+            self.ui.pause(seconds)
 
     def _input(self, prompt):
         try:
