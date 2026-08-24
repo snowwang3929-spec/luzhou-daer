@@ -416,20 +416,29 @@ class Player:
 
     def check_chi_all(self, target_card):
         """返回所有合法的吃牌方案(含比牌), 每个方案 = [吃的两张, (比牌三张)?]
-        注意: 过吃的牌不能再吃 (除非胡)"""
+        注意: 过吃的牌不能再吃 (除非胡)
+        规则: 一坎(3张完全相同的牌)不能拆开去组成吃牌"""
         # 过牌检查: 这张牌已经过吃过了 → 不能再吃
         if self.is_chi_passed(target_card):
             return []
 
         flat_hand = [card for column in self.hand_matrix for card in column]
 
-        def get_chi_pairs(hand_list, t_card):
+        # 找出所有"坎"(3张完全相同)的牌, 这些牌不能拆开用于吃
+        kan_cards = []
+        for column in self.hand_matrix:
+            if len(column) == 3:
+                kan_cards.extend(column)
+
+        def get_chi_pairs(hand_list, t_card, banned_ids):
             pairs = []
             v = t_card.value
             u = t_card.is_upper
 
             def find_c(val, is_up):
-                return [c for c in hand_list if c.value == val and c.is_upper == is_up]
+                # 排除被禁用的成坎牌
+                return [c for c in hand_list
+                        if c.value == val and c.is_upper == is_up and id(c) not in banned_ids]
 
             # 模式 1: 顺子
             patterns = [(v + 1, v + 2), (v - 1, v + 1), (v - 1, v - 2)]
@@ -458,7 +467,10 @@ class Player:
                 pairs.append([same_cards[0], opp_cards[0]])
             return pairs
 
-        possible_chi_pairs = get_chi_pairs(flat_hand, target_card)
+        # 成坎牌的 id 集合(禁用于吃)
+        kan_ids = set(id(c) for c in kan_cards)
+
+        possible_chi_pairs = get_chi_pairs(flat_hand, target_card, kan_ids)
         valid_plans = []
 
         for pair in possible_chi_pairs:
@@ -475,7 +487,7 @@ class Player:
                 temp_hand_for_bi = temp_hand.copy()
                 temp_hand_for_bi.remove(t_hand)
 
-                bi_pairs = get_chi_pairs(temp_hand_for_bi, t_hand)
+                bi_pairs = get_chi_pairs(temp_hand_for_bi, t_hand, kan_ids)
                 if bi_pairs:
                     bi_pair = bi_pairs[0]
                     valid_plans.append([pair, [t_hand, bi_pair[0], bi_pair[1]]])

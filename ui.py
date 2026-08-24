@@ -42,6 +42,7 @@ class GameUI:
         self._hand_canvas = None
         self._ghost_items = None     # 浮空牌的 canvas item ids
         self._ghost_card = None      # 当前浮空的牌
+        self._highlight_item = None  # 拖拽时高亮的目标牌 item
 
         self._build_layout()
 
@@ -262,6 +263,13 @@ class GameUI:
         offset = 34  # 叠牌时每张牌往下错开量, 恰好露出下面牌的字
 
         groups = self._stack_groups if self._stack_groups else [[c] for c in self._hand_cards]
+        # 若已有叠牌组, 需把所有未叠的单张牌也加进去显示
+        if self._stack_groups:
+            stacked = set()
+            for g in self._stack_groups:
+                stacked.update(id(c) for c in g)
+            unstacked = [c for c in self._hand_cards if id(c) not in stacked]
+            groups = self._stack_groups + [[c] for c in unstacked]
 
         # 计算每组的高度(用最大组决定行高)
         def group_height(g):
@@ -375,8 +383,17 @@ class GameUI:
         self._ghost_items = None
         self._ghost_card = None
 
+    def _clear_highlight(self):
+        """清除拖拽时的目标高亮"""
+        if self._highlight_item is not None and self._hand_canvas is not None:
+            try:
+                self._hand_canvas.itemconfigure(self._highlight_item, outline="#444", width=2)
+            except Exception:
+                pass
+        self._highlight_item = None
+
     def _move_ghost(self, event):
-        """让浮空牌跟随鼠标移动"""
+        """让浮空牌跟随鼠标移动, 并高亮目标牌"""
         if not self._ghost_items or self._hand_canvas is None:
             return
         canvas = self._hand_canvas
@@ -392,6 +409,35 @@ class GameUI:
         for item in self._ghost_items:
             canvas.itemconfigure(item, state="normal")
         canvas.tag_raise(self._ghost_items[0])
+
+        # 高亮鼠标下的目标牌
+        self._highlight_target(event)
+
+    def _highlight_target(self, event):
+        """拖拽时高亮鼠标下的目标牌边框(橙色)"""
+        canvas = self._hand_canvas
+        if canvas is None:
+            return
+        # 清除旧高亮
+        if self._highlight_item is not None:
+            try:
+                canvas.itemconfigure(self._highlight_item, outline="#444", width=2)
+            except Exception:
+                pass
+            self._highlight_item = None
+
+        if self._drag_from is None:
+            return
+        start_idx = self._drag_from[0]
+        target = self._find_card_at(event.x_root, event.y_root, start_idx)
+        if target is None or target == start_idx:
+            return
+        # 高亮目标单张牌(用 card_{target} tag 的矩形)
+        for item in canvas.find_all():
+            if canvas.type(item) == 'rectangle' and f"card_{target}" in canvas.gettags(item):
+                canvas.itemconfigure(item, outline="#f39c12", width=3)
+                self._highlight_item = item
+                break
 
     def _on_card_drag(self, event, idx):
         """拖动: 浮空牌跟随鼠标, 并检查是否靠近目标"""
@@ -412,6 +458,7 @@ class GameUI:
 
         if self._discard_mode:
             self._clear_ghost()
+            self._clear_highlight()
             card = self._hand_cards[idx]
             self._finish_wait(("discard", card))
             return
@@ -419,6 +466,7 @@ class GameUI:
         if abs(dx) < 8 and abs(dy) < 8:
             # 点击: 选择/交换
             self._clear_ghost()
+            self._clear_highlight()
             if self._selected_card_idx is None or self._selected_card_idx == idx:
                 self._selected_card_idx = idx
                 self.append_log(f"已选中第 {idx + 1} 张牌, 可再点一张交换或拖到牌上叠牌")
@@ -430,6 +478,7 @@ class GameUI:
             # 拖拽: 找目标牌, 靠近则吸附叠过去
             target = self._find_card_at(event.x_root, event.y_root, start_idx)
             self._clear_ghost()
+            self._clear_highlight()
             if target is not None and target != start_idx:
                 self._stack_card_on(start_idx, target)
             else:
@@ -453,8 +502,14 @@ class GameUI:
         offset = 34  # 叠牌错开量
         per_row = 16
 
-        # 当前分组与绘制位置保持一致
+        # 当前分组与绘制位置保持一致(也要把未叠的单张加进来)
         groups = self._stack_groups if self._stack_groups else [[c] for c in self._hand_cards]
+        if self._stack_groups:
+            stacked = set()
+            for g in self._stack_groups:
+                stacked.update(id(c) for c in g)
+            unstacked = [c for c in self._hand_cards if id(c) not in stacked]
+            groups = self._stack_groups + [[c] for c in unstacked]
         hand = self._hand_cards
 
         # 计算行高
