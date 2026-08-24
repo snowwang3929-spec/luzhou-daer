@@ -3,15 +3,15 @@
 # ==========================================
 # 牌桌布局:
 #   顶部: 玩家2 (上家)
-#   中部: 玩家3 (对家) + 底牌计数
-#   底部: 玩家1 (你) 的手牌(可点击) + 明牌区
-#   右侧: 操作按钮(胡/吃/碰/招/爆牌) + 事件日志
+#   中部: 玩家3 (对家) + 中央操作区 + 底牌
+#   底部: 玩家1 (你) 的手牌(可点击/拖拽) + 明牌区
+#   右侧: 事件日志 + 辅助按钮
 #
 # 交互方式:
-#   - 鼠标点击手牌 = 打牌 / 理牌(先选一张再选另一张交换)
-#   - 按钮 = 吃/碰/招/胡/爆牌等决策
-#   - 自动叠牌: 把顺子/坎叠成一摞只露字, 点击摞可展开
-#   - 事件驱动: GameCore 通过 self.ui 的 ask_* 方法询问玩家
+#   - 点击手牌 = 打牌
+#   - 拖拽手牌到另一张上 = 叠牌(自由堆叠)
+#   - 点击叠牌摞 = 展开
+#   - 吃/碰/招/胡等选择显示在中央操作区
 # ==========================================
 
 import tkinter as tk
@@ -26,19 +26,20 @@ class GameUI:
         self.root = root
         self.game = game
         self.root.title("泸州大二 (老八开)")
-        self.root.geometry("1200x820")
+        self.root.geometry("1200x850")
         self.root.configure(bg="#1a5c2a")  # 桌面绿
 
-        # ---------- 等待队列: 交互方法通过它等待玩家点击 ----------
+        # ---------- 等待队列 ----------
         self._result_queue = queue.Queue()
 
         # ---------- 状态 ----------
-        self._waiting = False          # 是否在等待玩家操作
-        self._selected_card_idx = None  # 理牌/打牌选中的牌索引
-        self._discard_mode = False     # 当前是否处于"打牌选择"模式
-        self._hand_cards = []          # 人类玩家当前手牌引用
-        self._chi_frame = None         # 吃法选择按钮区域
-        self._stack_groups = []        # 叠牌分组: 每个元素是一组手牌索引的列表
+        self._waiting = False
+        self._selected_card_idx = None
+        self._discard_mode = False
+        self._hand_cards = []          # 当前手牌 Card 对象列表(最新)
+        self._chi_frame = None         # 中央吃法选择区域
+        self._stack_groups = []        # 叠牌分组: 每个元素是 [Card, Card, ...] 列表
+        self._drag_info = None         # 拖拽状态: (原始索引, 当前x, 当前y)
 
         # ---------- 布局 ----------
         self._build_layout()
@@ -49,14 +50,13 @@ class GameUI:
 
     # ================= 布局构建 =================
     def _build_layout(self):
-        # 主框架: 左侧牌桌 + 右侧控制栏
         main = tk.Frame(self.root, bg="#1a5c2a")
         main.pack(fill="both", expand=True, padx=8, pady=8)
 
         left = tk.Frame(main, bg="#1a5c2a")
         left.pack(side="left", fill="both", expand=True)
 
-        right = tk.Frame(main, bg="#2d2d2d", width=300)
+        right = tk.Frame(main, bg="#2d2d2d", width=280)
         right.pack(side="right", fill="y")
         right.pack_propagate(False)
         self.right = right
@@ -64,81 +64,53 @@ class GameUI:
         # ---- 左侧牌桌 ----
         self.frame_p2 = tk.LabelFrame(left, text="玩家 2 (AI)", bg="#1a5c2a", fg="white",
                                       font=("微软雅黑", 11, "bold"))
-        self.frame_p2.pack(fill="x", pady=4)
+        self.frame_p2.pack(fill="x", pady=3)
 
         self.frame_p3 = tk.LabelFrame(left, text="玩家 3 (AI)", bg="#1a5c2a", fg="white",
                                       font=("微软雅黑", 11, "bold"))
-        self.frame_p3.pack(fill="x", pady=4)
+        self.frame_p3.pack(fill="x", pady=3)
+
+        # ---- 中央操作区: 吃/碰/招/胡的选择都显示在这里 ----
+        self.frame_action = tk.LabelFrame(left, text="操作区", bg="#145a32",
+                                          fg="#7fffd4", font=("微软雅黑", 11, "bold"))
+        self.frame_action.pack(fill="x", pady=3)
+        self.action_var = tk.StringVar(value="等待操作...")
+        tk.Label(self.frame_action, textvariable=self.action_var, bg="#145a32",
+                 fg="white", font=("微软雅黑", 11), wraplength=700,
+                 justify="left").pack(anchor="w", padx=8, pady=2)
+        self.action_buttons = tk.Frame(self.frame_action, bg="#145a32")
+        self.action_buttons.pack(fill="x", padx=6, pady=4)
+        self._action_btn_widgets = {}  # name -> Button
 
         self.frame_bottom = tk.LabelFrame(left, text="底牌", bg="#1a5c2a", fg="white",
                                           font=("微软雅黑", 11, "bold"))
-        self.frame_bottom.pack(fill="x", pady=4)
+        self.frame_bottom.pack(fill="x", pady=3)
 
         self.frame_p1_public = tk.LabelFrame(left, text="你的明牌区", bg="#1a5c2a", fg="yellow",
                                              font=("微软雅黑", 11, "bold"))
-        self.frame_p1_public.pack(fill="x", pady=4)
+        self.frame_p1_public.pack(fill="x", pady=3)
 
-        self.frame_p1 = tk.LabelFrame(left, text="你的手牌 (点击打牌; 叠牌后点击摞展开)", bg="#1a5c2a", fg="yellow",
+        self.frame_p1 = tk.LabelFrame(left, text="你的手牌 (点击打牌; 拖拽到另一张上叠牌; 点击摞展开)",
+                                      bg="#1a5c2a", fg="yellow",
                                       font=("微软雅黑", 11, "bold"))
-        self.frame_p1.pack(fill="both", expand=True, pady=4)
+        self.frame_p1.pack(fill="both", expand=True, pady=3)
 
-        # ---- 右侧控制栏 ----
-        tk.Label(right, text="操作", bg="#2d2d2d", fg="white",
-                 font=("微软雅黑", 13, "bold")).pack(pady=8)
-
-        self.btn_hu = tk.Button(right, text="胡牌", font=("微软雅黑", 12, "bold"),
-                                bg="#c0392b", fg="white", state="disabled",
-                                command=lambda: self._finish_wait(("hu", None)))
-        self.btn_hu.pack(fill="x", padx=10, pady=3)
-
-        self.btn_zhao = tk.Button(right, text="招牌", font=("微软雅黑", 12, "bold"),
-                                  bg="#8e44ad", fg="white", state="disabled",
-                                  command=lambda: self._finish_wait(("zhao", None)))
-        self.btn_zhao.pack(fill="x", padx=10, pady=3)
-
-        self.btn_peng = tk.Button(right, text="碰牌", font=("微软雅黑", 12, "bold"),
-                                  bg="#2980b9", fg="white", state="disabled",
-                                  command=lambda: self._finish_wait(("peng", None)))
-        self.btn_peng.pack(fill="x", padx=10, pady=3)
-
-        self.btn_chi = tk.Button(right, text="吃牌", font=("微软雅黑", 12, "bold"),
-                                 bg="#27ae60", fg="white", state="disabled",
-                                 command=lambda: self._finish_wait(("chi", None)))
-        self.btn_chi.pack(fill="x", padx=10, pady=3)
-
-        self.btn_baopai = tk.Button(right, text="爆牌", font=("微软雅黑", 12, "bold"),
-                                    bg="#f39c12", fg="white", state="disabled",
-                                    command=lambda: self._finish_wait(("baopai", None)))
-        self.btn_baopai.pack(fill="x", padx=10, pady=3)
-
-        self.btn_pass = tk.Button(right, text="过(不吃)", font=("微软雅黑", 12, "bold"),
-                                  bg="#7f8c8d", fg="white", state="disabled",
-                                  command=lambda: self._finish_wait(("pass", None)))
-        self.btn_pass.pack(fill="x", padx=10, pady=3)
-
+        # ---- 右侧: 日志 + 辅助按钮 ----
         self.btn_sort = tk.Button(right, text="自动理牌", font=("微软雅黑", 11),
-                                  bg="#34495e", fg="white",
-                                  command=self.auto_sort_hand)
+                                  bg="#34495e", fg="white", command=self.auto_sort_hand)
         self.btn_sort.pack(fill="x", padx=10, pady=3)
 
-        self.btn_stack = tk.Button(right, text="自动叠牌(顺子/坎)", font=("微软雅黑", 11),
-                                   bg="#16a085", fg="white",
-                                   command=self.auto_stack_hand)
-        self.btn_stack.pack(fill="x", padx=10, pady=3)
-
-        self.btn_unstack = tk.Button(right, text="展开叠牌", font=("微软雅黑", 11),
-                                     bg="#8e44ad", fg="white",
-                                     command=self.unstack_hand)
+        self.btn_unstack = tk.Button(right, text="全部展开", font=("微软雅黑", 11),
+                                     bg="#8e44ad", fg="white", command=self.unstack_hand)
         self.btn_unstack.pack(fill="x", padx=10, pady=3)
 
         self.btn_quit = tk.Button(right, text="退出", font=("微软雅黑", 11),
                                   bg="#c0392b", fg="white", command=self.root.destroy)
         self.btn_quit.pack(fill="x", padx=10, pady=3)
 
-        # 日志区
         tk.Label(right, text="事件日志", bg="#2d2d2d", fg="white",
                  font=("微软雅黑", 12, "bold")).pack(pady=(12, 4))
-        self.log_text = tk.Text(right, height=12, bg="#1e1e1e", fg="#e8e8e8",
+        self.log_text = tk.Text(right, height=16, bg="#1e1e1e", fg="#e8e8e8",
                                 font=("Consolas", 9), state="disabled")
         self.log_text.pack(fill="both", expand=True, padx=8, pady=4)
 
@@ -146,6 +118,25 @@ class GameUI:
         self.status_var = tk.StringVar(value="准备开始...")
         tk.Label(self.root, textvariable=self.status_var, bg="#1a5c2a", fg="white",
                  font=("微软雅黑", 10)).pack(side="bottom", fill="x")
+
+    # ================= 中央操作区 =================
+    def _set_action_message(self, msg):
+        """在中央操作区显示提示文字"""
+        self.action_var.set(msg)
+
+    def _clear_action_buttons(self):
+        for w in self.action_buttons.winfo_children():
+            w.destroy()
+        self._action_btn_widgets = {}
+
+    def _show_action_buttons(self, specs):
+        """在中央操作区显示按钮. specs = [(名字, 文本, 颜色, 回调), ...]"""
+        self._clear_action_buttons()
+        for name, text, color, cb in specs:
+            b = tk.Button(self.action_buttons, text=text, font=("微软雅黑", 12, "bold"),
+                          bg=color, fg="white", command=cb)
+            b.pack(side="left", padx=4, pady=2)
+            self._action_btn_widgets[name] = b
 
     # ================= 界面刷新 =================
     def refresh(self, message=""):
@@ -163,7 +154,6 @@ class GameUI:
         self._draw_hand_area(players[0])
 
     def _draw_player_area(self, frame, player):
-        """绘制 AI 玩家区域(明牌 + 手牌背面)"""
         for w in frame.winfo_children():
             w.destroy()
         info = f"玩家 {player.player_id}  得分:{player.total_score}"
@@ -171,16 +161,15 @@ class GameUI:
             info += " [爆牌]"
         tk.Label(frame, text=info, bg="#1a5c2a", fg="white",
                  font=("微软雅黑", 10)).pack(anchor="w", padx=6)
-        # 明牌: 用长条牌显示
         if player.public_cards:
-            canvas = tk.Canvas(frame, bg="#1a5c2a", height=90,
+            canvas = tk.Canvas(frame, bg="#1a5c2a", height=84,
                                highlightthickness=0)
             canvas.pack(fill="x", padx=6, pady=2)
             x = 4
             for g in player.public_cards:
                 for c in g[1:]:
-                    self._draw_card_shape(canvas, x, 6, 34, 74, c)
-                    x += 38
+                    self._draw_card_shape(canvas, x, 6, 32, 68, c)
+                    x += 36
                 x += 8
         else:
             tk.Label(frame, text="明牌: (无)", bg="#1a5c2a", fg="#888",
@@ -189,30 +178,26 @@ class GameUI:
                  bg="#1a5c2a", fg="#bbb", font=("微软雅黑", 9)).pack(anchor="w", padx=6)
 
     def _draw_public_area(self, frame, player):
-        """绘制人类玩家明牌区(长条形牌)"""
         for w in frame.winfo_children():
             w.destroy()
         if player.public_cards:
-            canvas = tk.Canvas(frame, bg="#1a5c2a", height=100,
+            canvas = tk.Canvas(frame, bg="#1a5c2a", height=96,
                                highlightthickness=0)
             canvas.pack(fill="x", padx=4, pady=4)
             x = 8
             for g in player.public_cards:
                 for c in g[1:]:
-                    self._draw_card_shape(canvas, x, 8, 40, 84, c)
-                    x += 44
+                    self._draw_card_shape(canvas, x, 8, 38, 80, c)
+                    x += 42
                 x += 10
         else:
             tk.Label(frame, text="(无明牌)", bg="#1a5c2a", fg="#888",
                      font=("微软雅黑", 9)).pack(anchor="w", padx=6)
 
     def _draw_card_shape(self, canvas, x, y, w, h, card, tag=None, partial=False):
-        """绘制一张长条形字牌(白底黑边, 居中大字, 红黑区分)
-        partial=True 时只画顶部露出的一小条(叠牌用)"""
         canvas.create_rectangle(x, y, x + w, y + h, fill="white",
                                 outline="#444", width=2, tags=tag)
         if partial:
-            # 叠牌只露头部: 显示字的小条
             big_color = "#c0392b" if card.is_red else "#1a1a1a"
             canvas.create_text(x + w / 2, y + h / 2, text=card.char,
                                fill=big_color, font=("微软雅黑", 12, "bold"))
@@ -227,9 +212,20 @@ class GameUI:
             canvas.create_text(x + w / 2, y + h - 8, text=str(card.value),
                                fill="#999", font=("微软雅黑", 7))
 
+    # ================= 手牌绘制(含叠牌与拖拽) =================
+    def _sync_stack_groups(self):
+        """把叠牌分组与当前手牌同步: 去掉已不在手牌中的牌, 空组删除"""
+        hand = set(id(c) for c in self.game.players[0].raw_cards)
+        new_groups = []
+        for g in self._stack_groups:
+            valid = [c for c in g if id(c) in hand]
+            if valid:
+                new_groups.append(valid)
+        self._stack_groups = new_groups
+
     def _draw_hand_area(self, player):
-        """绘制人类玩家手牌(长条形牌, 支持叠牌)"""
         self._hand_cards = list(player.raw_cards)
+        self._sync_stack_groups()
         for w in self.frame_p1.winfo_children():
             w.destroy()
 
@@ -241,14 +237,17 @@ class GameUI:
         card_w, card_h = 42, 92
         gap = 3
 
-        # 计算总宽度, 判断是否需要两行
-        n = len(self._hand_cards)
-        # 叠牌时组数更少
-        groups = self._stack_groups if self._stack_groups else [[i] for i in range(n)]
-        group_count = len(groups)
+        # 生成组列表: 每张牌属于哪个组
+        hand_ids = [id(c) for c in self._hand_cards]
+        group_of = {}
+        for gi, g in enumerate(self._stack_groups):
+            for c in g:
+                group_of[id(c)] = gi
 
-        # 简单起见: 所有牌(含叠组)横排, 叠组占一个牌位宽
-        per_row = 18  # 一行最多18张
+        groups = self._stack_groups if self._stack_groups else [[c] for c in self._hand_cards]
+
+        per_row = 17
+        group_count = len(groups)
         rows = (group_count + per_row - 1) // per_row if group_count > 0 else 1
         canvas_h = rows * (card_h + 26) + 10
         canvas = tk.Canvas(self.frame_p1, bg="#1a5c2a", height=canvas_h,
@@ -256,7 +255,7 @@ class GameUI:
         canvas.pack(fill="x", padx=4, pady=4)
 
         selected = self._selected_card_idx
-        gi = 0  # 组序号
+        gi = 0
         for g in groups:
             row = gi // per_row
             col = gi % per_row
@@ -264,34 +263,30 @@ class GameUI:
             y_base = 12 + row * (card_h + 26)
 
             if len(g) == 1:
-                # 单张牌
-                idx = g[0]
-                card = self._hand_cards[idx]
+                card = g[0]
+                idx = self._hand_cards.index(card)
                 y0 = y_base + (10 if selected == idx else 0)
                 tag = f"card_{idx}"
                 self._draw_card_shape(canvas, x0, y0, card_w, card_h, card, tag=tag)
                 canvas.create_text(x0 + card_w / 2, y0 + card_h - 7,
                                    text=str(idx + 1), fill="#999", font=("微软雅黑", 6))
-                canvas.tag_bind(tag, "<Button-1>",
-                                lambda e, i=idx: self._on_card_click(i))
+                # 点击 + 拖拽
+                canvas.tag_bind(tag, "<Button-1>", lambda e, i=idx: self._on_card_press(e, i))
+                canvas.tag_bind(tag, "<B1-Motion>", lambda e, i=idx: self._on_card_drag(e, i))
+                canvas.tag_bind(tag, "<ButtonRelease-1>", lambda e, i=idx: self._on_card_release(e, i))
             else:
-                # 叠牌组: 第一张完整, 其余只露头部18px
+                # 叠牌组
                 head = 18
-                total_h = card_h + (len(g) - 1) * head
                 tag = f"stack_{gi}"
-                # 画一张底牌外框占位
-                for k, idx in enumerate(g):
-                    card = self._hand_cards[idx]
+                for k, card in enumerate(g):
                     cy = y_base + k * head
                     if k == 0:
                         self._draw_card_shape(canvas, x0, cy, card_w, card_h, card, tag=tag)
                     else:
-                        # 只露头部
                         self._draw_card_shape(canvas, x0, cy, card_w, head + 6, card,
                                               tag=tag, partial=True)
-                # 点击叠牌组: 展开该组
-                canvas.tag_bind(tag, "<Button-1>",
-                                lambda e, gg=g: self._expand_stack(gg))
+                # 点击叠牌组 = 展开
+                canvas.tag_bind(tag, "<Button-1>", lambda e, gg=g: self._expand_stack(gg))
             gi += 1
 
         self._hand_canvas = canvas
@@ -303,23 +298,100 @@ class GameUI:
         tk.Label(self.frame_bottom, text=f"底牌剩余: {n} 张", bg="#1a5c2a", fg="white",
                  font=("微软雅黑", 11, "bold")).pack(anchor="w", padx=6)
 
-    # ================= 手牌点击: 打牌 / 理牌 =================
-    def _on_card_click(self, idx):
-        """点击手牌: 打牌模式下=打出; 理牌模式下=选择交换"""
+    # ================= 手牌拖拽: 自由叠牌 =================
+    def _on_card_press(self, event, idx):
+        """按住一张牌: 打牌模式=准备打; 理牌模式=准备拖拽"""
         if self._discard_mode:
+            # 打牌模式: 松开即打出, 这里先记录
+            self._drag_info = ("discard", idx, event.x_root, event.y_root)
+        else:
+            # 理牌模式: 开始拖拽
+            self._drag_info = ("drag", idx, event.x_root, event.y_root)
+            self._selected_card_idx = idx
+            self._draw_hand_area(self.game.players[0])
+
+    def _on_card_drag(self, event, idx):
+        if self._drag_info is None:
+            return
+        self._drag_info = (self._drag_info[0], idx, event.x_root, event.y_root)
+
+    def _on_card_release(self, event, idx):
+        if self._drag_info is None:
+            return
+        mode, start_idx, sx, sy = self._drag_info
+        self._drag_info = None
+
+        if mode == "discard":
+            # 打牌模式: 无论拖没拖, 点击即打出
             card = self._hand_cards[idx]
             self._finish_wait(("discard", card))
-        else:
-            if self._selected_card_idx is None:
+            return
+
+        # 理牌模式: 判断是点击(选择/交换)还是拖拽叠牌
+        dx = event.x_root - sx
+        dy = event.y_root - sy
+        if abs(dx) < 5 and abs(dy) < 5:
+            # 视为点击: 第一次选中, 第二次交换
+            if self._selected_card_idx is None or self._selected_card_idx == idx:
                 self._selected_card_idx = idx
-                self.append_log(f"已选中第 {idx + 1} 张牌, 再点一张交换位置")
+                self.append_log(f"已选中第 {idx + 1} 张牌, 可再点一张交换位置或拖到牌上叠牌")
                 self._draw_hand_area(self.game.players[0])
             else:
-                if self._selected_card_idx != idx:
-                    self._swap_hand_cards(self._selected_card_idx, idx)
-                    self.append_log(f"交换了第 {self._selected_card_idx + 1} 张和第 {idx + 1} 张")
+                self._swap_hand_cards(self._selected_card_idx, idx)
                 self._selected_card_idx = None
-                self._draw_hand_area(self.game.players[0])
+        else:
+            # 拖拽: 找出拖拽目标(鼠标下的牌)
+            target = self._find_card_at(event.x_root, event.y_root)
+            if target is not None and target != idx:
+                self._stack_card_on(idx, target)
+            else:
+                # 没拖到牌上: 视为移动到该位置(交换)
+                pass
+            self._selected_card_idx = None
+
+    def _find_card_at(self, root_x, root_y):
+        """根据屏幕坐标找到鼠标下的手牌索引(不含拖拽中的牌)"""
+        # 转 canvas 坐标
+        canvas = self._hand_canvas
+        if canvas is None:
+            return None
+        cx = canvas.winfo_rootx()
+        cy = canvas.winfo_rooty()
+        local_x = root_x - cx
+        local_y = root_y - cy
+
+        card_w, card_h = 42, 92
+        gap = 3
+        hand = self._hand_cards
+        # 按绘制位置反推: 用 canvas.find_overlapping 更可靠
+        items = canvas.find_overlapping(local_x - 5, local_y - 5, local_x + 5, local_y + 5)
+        for item in items:
+            tags = canvas.gettags(item)
+            for t in tags:
+                if t.startswith("card_"):
+                    return int(t.split("_")[1])
+        return None
+
+    def _stack_card_on(self, src_idx, dst_idx):
+        """把 src_idx 的牌叠到 dst_idx 的牌上(自由叠牌)"""
+        player = self.game.players[0]
+        src_card = self._hand_cards[src_idx]
+        dst_card = self._hand_cards[dst_idx]
+
+        # 找到 dst 所在组, 把 src 加进去
+        for g in self._stack_groups:
+            if dst_card in g:
+                if src_card not in g:
+                    g.append(src_card)
+                self._sync_stack_groups()
+                self.append_log(f"叠牌: {src_card.char} 叠到 {dst_card.char} 上")
+                self._draw_hand_area(player)
+                return
+        # dst 是单张(不在任何组): 新建组
+        self._stack_groups.append([dst_card, src_card])
+        self._sync_stack_groups()
+        self.append_log(f"叠牌: {src_card.char} 叠到 {dst_card.char} 上")
+        self._draw_hand_area(player)
 
     def _swap_hand_cards(self, i, j):
         player = self.game.players[0]
@@ -329,6 +401,18 @@ class GameUI:
             player.sort_hand_matrix_only()
             self._draw_hand_area(player)
 
+    def _expand_stack(self, group):
+        """展开一个叠牌组"""
+        new_groups = []
+        for g in self._stack_groups:
+            if g == group:
+                for c in g:
+                    new_groups.append([c])
+            else:
+                new_groups.append(g)
+        self._stack_groups = new_groups
+        self._draw_hand_area(self.game.players[0])
+
     def auto_sort_hand(self):
         player = self.game.players[0]
         player.sort_hand()
@@ -337,81 +421,10 @@ class GameUI:
         self.append_log("已自动理牌")
         self._draw_hand_area(player)
 
-    # ================= 叠牌功能 =================
-    def auto_stack_hand(self):
-        """自动叠牌: 扫描手牌, 把顺子(同大小写连续3张)和坎(3张同)叠成一摞"""
-        player = self.game.players[0]
-        cards = player.raw_cards
-        n = len(cards)
-        used = [False] * n
-        groups = []
-
-        # 1. 先找坎(3张完全相同的牌)
-        from collections import defaultdict
-        by_key = defaultdict(list)
-        for i, c in enumerate(cards):
-            by_key[(c.value, c.is_upper)].append(i)
-
-        for key, idxs in by_key.items():
-            if len(idxs) >= 3:
-                groups.append(idxs[:3])
-                for j in idxs[:3]:
-                    used[j] = True
-
-        # 2. 再找顺子(同大小写连续3张)
-        for i, c in enumerate(cards):
-            if used[i]:
-                continue
-            # 尝试以 i 为起点找 v, v+1, v+2
-            seq = [i]
-            cur_val = c.value
-            u = c.is_upper
-            for nv in (cur_val + 1, cur_val + 2):
-                if nv > 10:
-                    break
-                found = None
-                for j in range(n):
-                    if not used[j] and j not in seq:
-                        cc = cards[j]
-                        if cc.value == nv and cc.is_upper == u:
-                            found = j
-                            break
-                if found is None:
-                    break
-                seq.append(found)
-            if len(seq) == 3:
-                groups.append(seq)
-                for j in seq:
-                    used[j] = True
-
-        # 3. 剩余单张
-        for i in range(n):
-            if not used[i]:
-                groups.append([i])
-
-        self._stack_groups = groups
-        self._selected_card_idx = None
-        stacked_count = sum(1 for g in groups if len(g) > 1)
-        self.append_log(f"已自动叠牌: {stacked_count} 组顺子/坎叠在一起")
-        self._draw_hand_area(player)
-
     def unstack_hand(self):
-        """展开所有叠牌"""
         self._stack_groups = []
         self._selected_card_idx = None
         self.append_log("已展开所有叠牌")
-        self._draw_hand_area(self.game.players[0])
-
-    def _expand_stack(self, group):
-        """点击叠牌组: 展开该组(该组拆成单张, 其他保持)"""
-        new_groups = []
-        for g in self._stack_groups:
-            if g == group:
-                for idx in g:
-                    new_groups.append([idx])
-            else:
-                new_groups.append(g)
-        self._stack_groups = new_groups
         self._draw_hand_area(self.game.players[0])
 
     # ================= 日志 =================
@@ -426,13 +439,29 @@ class GameUI:
     def set_status(self, msg):
         self.status_var.set(msg)
 
-    # ================= 交互接口 (GameCore 调用) =================
+    # ================= 交互接口 =================
     def _wait_for_result(self, prompt, buttons=None):
         self._waiting = True
         self.set_status(prompt)
         self.append_log(f"▶ {prompt}")
+        self._set_action_message(prompt)
 
-        self._enable_buttons(buttons or [])
+        # 在中央操作区显示按钮
+        btn_map = {
+            "hu": ("胡牌", "#c0392b"),
+            "zhao": ("招牌", "#8e44ad"),
+            "peng": ("碰牌", "#2980b9"),
+            "chi": ("吃牌", "#27ae60"),
+            "baopai": ("爆牌", "#f39c12"),
+            "pass": ("过(不吃)", "#7f8c8d"),
+        }
+        specs = []
+        for name in (buttons or []):
+            if name in btn_map:
+                text, color = btn_map[name]
+                specs.append((name, text, color,
+                              lambda n=name: self._finish_wait((n, None))))
+        self._show_action_buttons(specs)
 
         while self._result_queue.empty():
             self.root.update()
@@ -440,16 +469,8 @@ class GameUI:
         self._waiting = False
         result = self._result_queue.get()
 
-        self._enable_buttons([])
+        self._clear_action_buttons()
         return result
-
-    def _enable_buttons(self, names):
-        self.btn_hu.configure(state="normal" if "hu" in names else "disabled")
-        self.btn_zhao.configure(state="normal" if "zhao" in names else "disabled")
-        self.btn_peng.configure(state="normal" if "peng" in names else "disabled")
-        self.btn_chi.configure(state="normal" if "chi" in names else "disabled")
-        self.btn_baopai.configure(state="normal" if "baopai" in names else "disabled")
-        self.btn_pass.configure(state="normal" if "pass" in names else "disabled")
 
     def _finish_wait(self, result):
         if self._waiting:
@@ -477,33 +498,33 @@ class GameUI:
         return result[0] == "hu"
 
     def ask_chi_plan(self, player, target, chi_plans, source="自摸"):
+        """选择吃法: 在中央操作区显示吃法按钮"""
         self.refresh(f"玩家 {player.player_id} 可以吃 {target} ({source})")
+        self._set_action_message(f"吃 {target} 的方式:")
 
-        self._chi_frame = tk.Frame(self.right, bg="#2d2d2d")
-        self._chi_frame.pack(fill="x", padx=10, pady=4)
-        tk.Label(self._chi_frame, text=f"吃 {target} 的方式:", bg="#2d2d2d",
-                 fg="yellow", font=("微软雅黑", 11, "bold")).pack()
-
+        # 中央区动态生成吃法按钮
+        self._chi_frame = tk.Frame(self.frame_action, bg="#145a32")
+        self._chi_frame.pack(fill="x", padx=6, pady=4)
         for i, plan in enumerate(chi_plans):
             pair_str = ", ".join(str(c) for c in plan[0])
             desc = f"用 {pair_str} 吃"
             if len(plan) > 1:
                 bi_str = ", ".join(str(c) for c in plan[1])
                 desc += f" (比牌:{bi_str})"
-            b = tk.Button(self._chi_frame, text=desc, font=("微软雅黑", 9),
+            b = tk.Button(self._chi_frame, text=desc, font=("微软雅黑", 10),
                           bg="#27ae60", fg="white",
                           command=lambda p=plan: self._finish_wait(("chi", p)))
-            b.pack(fill="x", pady=1)
-
+            b.pack(side="left", padx=4, pady=2)
         b_pass = tk.Button(self._chi_frame, text="不吃 (过吃)",
-                           font=("微软雅黑", 9), bg="#7f8c8d", fg="white",
+                           font=("微软雅黑", 10), bg="#7f8c8d", fg="white",
                            command=lambda: self._finish_wait(("pass", None)))
-        b_pass.pack(fill="x", pady=1)
+        b_pass.pack(side="left", padx=4, pady=2)
 
         result = self._wait_for_result(
             f"请选择吃 {target} 的方式", buttons=[])
         self._chi_frame.destroy()
         self._chi_frame = None
+        self._set_action_message("等待操作...")
 
         if result[0] == "chi":
             return result[1]
@@ -514,6 +535,7 @@ class GameUI:
         self._discard_mode = True
         self._selected_card_idx = None
         self._stack_groups = []
+        self._set_action_message("请点击要打出的牌")
         result = self._wait_for_result(
             f"玩家 {player.player_id} 请点击要打出的牌", buttons=[])
         self._discard_mode = False
@@ -521,13 +543,13 @@ class GameUI:
             card = result[1]
             player.raw_cards.remove(card)
             player.sort_hand()
+            self._stack_groups = []
             self.refresh()
             return card
         return None
 
 
 def run_gui(human_id=1, total_rounds=1):
-    """启动 GUI 游戏"""
     from game_core import GameCore
     root = tk.Tk()
     game = GameCore(human_id=human_id, total_rounds=total_rounds, ui=None)
