@@ -27,6 +27,22 @@ class Player:
             card_groups[card_key].append(card)
         self.hand_matrix = list(card_groups.values())
         self.hand_matrix.sort(key=lambda col: (col[0].value, col[0].is_upper))
+        # 同步重排 raw_cards, 使顺序与 hand_matrix 一致 (UI 按 raw_cards 显示)
+        sorted_cards = []
+        for col in self.hand_matrix:
+            sorted_cards.extend(col)
+        self.raw_cards = sorted_cards
+
+    def sort_hand_matrix_only(self):
+        """只重排 hand_matrix(手动理牌后同步), 不改变 raw_cards 顺序"""
+        card_groups = {}
+        for card in self.raw_cards:
+            card_key = f"{card.is_upper}_{card.value}"
+            if card_key not in card_groups:
+                card_groups[card_key] = []
+            card_groups[card_key].append(card)
+        self.hand_matrix = list(card_groups.values())
+        self.hand_matrix.sort(key=lambda col: (col[0].value, col[0].is_upper))
 
     def add_card(self, new_card):
         self.raw_cards.append(new_card)

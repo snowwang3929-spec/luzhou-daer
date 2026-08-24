@@ -28,7 +28,7 @@ def _is_windows_console():
 
 
 class GameCore:
-    def __init__(self, human_id=1, total_rounds=1):
+    def __init__(self, human_id=1, total_rounds=1, ui=None):
         self.human_id = human_id
         self.total_rounds = total_rounds
         self.players = [Player(1, is_human=(human_id == 1)),
@@ -40,6 +40,8 @@ class GameCore:
         self.bottom_cards = []
         self.round_log = []
         self._last_winner = None
+        self.ui = ui  # GUI 界面对象(可选); None 表示 CLI 终端模式
+        self._log_handler = None  # 日志回调(可选)
 
     # ================= 每局初始化 =================
     def start_new_round(self):
@@ -56,9 +58,9 @@ class GameCore:
         self.players[2].receive_cards(self.deck[40:60])
         self.bottom_cards = self.deck[60:80]
 
-        print(f"\n{'='*50}")
-        print(f"   第 {self.round_no} 局 开始  (庄家: 玩家 {self.dealer_index + 1})")
-        print(f"{'='*50}")
+        self.log(f"\n{'='*50}")
+        self.log(f"   第 {self.round_no} 局 开始  (庄家: 玩家 {self.dealer_index + 1})")
+        self.log(f"{'='*50}")
 
         for p in self.players:
             p.sort_hand()
@@ -74,7 +76,7 @@ class GameCore:
             return None
         new_card = self.bottom_cards.pop(0)
         if not silent:
-            print(f"-> 玩家 {player.player_id} 摸底牌: {new_card}")
+            self.log(f"-> 玩家 {player.player_id} 摸底牌: {new_card}")
         return new_card
 
     def take_from_bottom(self, count):
@@ -92,21 +94,21 @@ class GameCore:
         dealer = self.players[self.dealer_index]
 
         # ---------- 庄家摸底牌第一张(天胡机会) ----------
-        print(f"\n[庄家] 玩家 {dealer.player_id} 摸底牌第一张...")
+        self.log(f"\n[庄家] 玩家 {dealer.player_id} 摸底牌第一张...")
 
         # 摸底前: 如果听牌, 可以选择爆牌
         if dealer.is_ready() and not dealer.baopai:
             if dealer.is_human:
                 if self._ask_baopai(dealer):
-                    print(f"  💣 玩家 {dealer.player_id} 爆牌! 之后只能胡或招, 档位+1!")
+                    self.log(f"  💣 玩家 {dealer.player_id} 爆牌! 之后只能胡或招, 档位+1!")
             else:
                 if AI.want_baopai(dealer):
                     dealer.baopai = True
-                    print(f"  💣 AI 玩家 {dealer.player_id} 爆牌! 档位+1!")
+                    self.log(f"  💣 AI 玩家 {dealer.player_id} 爆牌! 档位+1!")
 
         first_card = self.draw_card(dealer)
         if first_card is None:
-            print("底牌为空, 流局!")
+            self.log("底牌为空, 流局!")
             return None
 
         # 天胡检测 (手牌 + 摸的牌 = 21张能胡)
@@ -138,16 +140,16 @@ class GameCore:
             if not current_player.baopai and current_player.is_ready():
                 if current_player.is_human:
                     if self._ask_baopai(current_player):
-                        print(f"  💣 玩家 {current_player.player_id} 爆牌! 只能胡或招, 档位+1!")
+                        self.log(f"  💣 玩家 {current_player.player_id} 爆牌! 只能胡或招, 档位+1!")
                 else:
                     if AI.want_baopai(current_player):
                         current_player.baopai = True
-                        print(f"  💣 AI 玩家 {current_player.player_id} 爆牌! 档位+1!")
+                        self.log(f"  💣 AI 玩家 {current_player.player_id} 爆牌! 档位+1!")
 
             # 1. 摸牌(不加入手牌)
             card = self.draw_card(current_player)
             if card is None:
-                print("底牌摸光, 流局!")
+                self.log("底牌摸光, 流局!")
                 break
 
             # 2. 自摸胡检测 (手牌 + 摸的牌)
@@ -170,7 +172,7 @@ class GameCore:
             if result is None:
                 # 自隆后没打牌 → 轮到下家
                 current_index = (current_index + 1) % 3
-                print("-" * 40)
+                self.log("-" * 40)
                 continue
             discarded, next_index = result
             if next_index is not None:
@@ -178,9 +180,9 @@ class GameCore:
                 continue
             # 无人中断 → 轮到下家
             current_index = (current_index + 1) % 3
-            print("-" * 40)
+            self.log("-" * 40)
 
-        print("\n========== 流局 ==========")
+        self.log("\n========== 流局 ==========")
         return None
 
     # ================= 摸牌后处理 =================
@@ -207,18 +209,18 @@ class GameCore:
                 for c in taken:
                     player.add_card(c)
                 if taken:
-                    print(f"  🎴 玩家 {player.player_id} 第{long_count}隆, 从底牌补 {extra} 张: {', '.join(str(c) for c in taken)}")
+                    self.log(f"  🎴 玩家 {player.player_id} 第{long_count}隆, 从底牌补 {extra} 张: {', '.join(str(c) for c in taken)}")
             # 隆后重新检测自摸胡
             ok, xi, live_xi, _ = player.check_hu()
             if ok:
                 if player.is_human:
                     if self._ask_hu_self(player):
-                        print(f"  🎉 玩家 {player.player_id} 隆后自摸胡牌!")
+                        self.log(f"  🎉 玩家 {player.player_id} 隆后自摸胡牌!")
                         self._settle_win(player, None, tianhu=False)
                         self._last_winner = player.player_id
                         return "win"
                 else:
-                    print(f"  🎉 玩家 {player.player_id} 隆后自摸胡牌!")
+                    self.log(f"  🎉 玩家 {player.player_id} 隆后自摸胡牌!")
                     self._settle_win(player, None, tianhu=False)
                     self._last_winner = player.player_id
                     return "win"
@@ -229,7 +231,7 @@ class GameCore:
             player.action_peng(drawn_card)  # 摸的牌 + 手牌2张 = 碰
             d = self._do_discard(player)  # 打牌(人类自选/AI自动)
             if d:
-                print(f"<- 玩家 {player.player_id} 碰完打出: {d}")
+                self.log(f"<- 玩家 {player.player_id} 碰完打出: {d}")
                 sub = self._broadcast_interrupt(d, current_index)
                 if sub == "win":
                     return "win"
@@ -254,7 +256,7 @@ class GameCore:
                 player.action_chi(drawn_card, chosen_plan)
                 d = self._do_discard(player)
                 if d:
-                    print(f"<- 玩家 {player.player_id} 吃完打出: {d}")
+                    self.log(f"<- 玩家 {player.player_id} 吃完打出: {d}")
                     sub = self._broadcast_interrupt(d, current_index)
                     if sub == "win":
                         return "win"
@@ -266,15 +268,15 @@ class GameCore:
             else:
                 # 不吃 → 记录过牌, 丢掉摸的牌
                 player.add_passed_chi(drawn_card)
-                print(f"  🚫 玩家 {player.player_id} 过吃 {drawn_card}, 之后不能再吃!")
-                print(f"<- 玩家 {player.player_id} 丢掉摸的牌: {drawn_card}")
+                self.log(f"  🚫 玩家 {player.player_id} 过吃 {drawn_card}, 之后不能再吃!")
+                self.log(f"<- 玩家 {player.player_id} 丢掉摸的牌: {drawn_card}")
                 sub = self._broadcast_interrupt(drawn_card, current_index)
                 if sub == "win":
                     return "win"
                 return drawn_card, sub
 
         # ---------- 4. 都做不到: 丢掉摸的牌 ----------
-        print(f"<- 玩家 {player.player_id} 丢掉摸的牌: {drawn_card}")
+        self.log(f"<- 玩家 {player.player_id} 丢掉摸的牌: {drawn_card}")
         sub = self._broadcast_interrupt(drawn_card, current_index)
         if sub == "win":
             return "win"
@@ -296,11 +298,11 @@ class GameCore:
         if len(player.raw_cards) == 0:
             ok, xi, live_xi, _ = player.check_hu()
             if ok:
-                print(f"  🎉 玩家 {player.player_id} 全明牌胡牌!!!")
+                self.log(f"  🎉 玩家 {player.player_id} 全明牌胡牌!!!")
                 self._settle_win(player, None, tianhu=False)
                 self._last_winner = player.player_id
             else:
-                print(f"⚠️ 玩家 {player.player_id} {action_name}后手牌为空且无法胡牌, 安全锁!")
+                self.log(f"⚠️ 玩家 {player.player_id} {action_name}后手牌为空且无法胡牌, 安全锁!")
                 self._last_winner = player.player_id
             return True
         return False
@@ -345,7 +347,7 @@ class GameCore:
                 if other.should_discard_after_zhao():
                     d = self._do_discard(other)  # 人类自选/AI自动
                     if d:
-                        print(f"  <- 玩家 {other.player_id} 招牌后打出: {d}")
+                        self.log(f"  <- 玩家 {other.player_id} 招牌后打出: {d}")
                         sub = self._broadcast_interrupt(d, i, depth + 1)
                         if sub == "win":
                             return "win"
@@ -355,7 +357,7 @@ class GameCore:
                         if self._check_full_ming_hu(other, "招牌"):
                             return "win"
                 else:
-                    print(f"  (玩家 {other.player_id} 第{other.count_zhao()}招, 不用打牌)")
+                    self.log(f"  (玩家 {other.player_id} 第{other.count_zhao()}招, 不用打牌)")
                 return (i + 1) % 3
 
         # 优先级2: 碰牌 (强制! 能碰必须碰; 爆牌玩家不能碰)
@@ -368,7 +370,7 @@ class GameCore:
                 other.action_peng(discarded)
                 d = self._do_discard(other)  # 人类自选/AI自动
                 if d:
-                    print(f"  <- 玩家 {other.player_id} 碰完打出: {d}")
+                    self.log(f"  <- 玩家 {other.player_id} 碰完打出: {d}")
                     sub = self._broadcast_interrupt(d, i, depth + 1)
                     if sub == "win":
                         return "win"
@@ -398,7 +400,7 @@ class GameCore:
                 next_player.action_chi(discarded, chosen_plan)
                 d = self._do_discard(next_player)  # 人类自选/AI自动
                 if d:
-                    print(f"  <- 玩家 {next_player.player_id} 吃完打出: {d}")
+                    self.log(f"  <- 玩家 {next_player.player_id} 吃完打出: {d}")
                     sub = self._broadcast_interrupt(d, next_index, depth + 1)
                     if sub == "win":
                         return "win"
@@ -411,7 +413,7 @@ class GameCore:
             else:
                 # 下家不吃 → 记录过牌
                 next_player.add_passed_chi(discarded)
-                print(f"  🚫 玩家 {next_player.player_id} 过吃 {discarded}, 之后不能再吃!")
+                self.log(f"  🚫 玩家 {next_player.player_id} 过吃 {discarded}, 之后不能再吃!")
 
         return None
 
@@ -431,16 +433,16 @@ class GameCore:
         winner.win_count += 1
 
         hu_type = "天胡" if tianhu else ("自摸" if target_card is None else "接炮")
-        print("\n" + "=" * 50)
-        print(f"  🎉 玩家 {winner.player_id} {hu_type} 胡牌!!!")
-        print(f"  - 总息数: {xi}  (死息 {xi - live_xi} + 活息 {live_xi})")
-        print(f"  - 红字数: {red_count}" + ("  (红字加成+1档)" if rules.get_red_bonus(red_count) else ""))
+        self.log("\n" + "=" * 50)
+        self.log(f"  🎉 玩家 {winner.player_id} {hu_type} 胡牌!!!")
+        self.log(f"  - 总息数: {xi}  (死息 {xi - live_xi} + 活息 {live_xi})")
+        self.log(f"  - 红字数: {red_count}" + ("  (红字加成+1档)" if rules.get_red_bonus(red_count) else ""))
         if winner.baopai:
-            print(f"  - 💣 爆牌加成 +1档")
+            self.log(f"  - 💣 爆牌加成 +1档")
         if tianhu:
-            print(f"  - 🌟 天胡加成 +1档")
-        print(f"  - 最终档次: {tier} 档  →  每家付 {points} 点")
-        print("=" * 50)
+            self.log(f"  - 🌟 天胡加成 +1档")
+        self.log(f"  - 最终档次: {tier} 档  →  每家付 {points} 点")
+        self.log("=" * 50)
 
         self.round_log.append({
             "round": self.round_no,
@@ -455,17 +457,24 @@ class GameCore:
         self.dealer_index = winner.player_id - 1
 
     # ================= 人类交互 =================
+    def log(self, msg=""):
+        """日志输出: UI 模式走回调, CLI 模式直接打印"""
+        if self._log_handler is not None:
+            self._log_handler(msg)
+        else:
+            print(msg)
+
     def _input(self, prompt):
         try:
             return input(prompt).strip()
         except (EOFError, KeyboardInterrupt):
-            print("\n[退出游戏]")
+            self.log("\n[退出游戏]")
             sys.exit(0)
 
     def _show_table(self, title=""):
         """显示桌面状态(明牌 + 人类玩家手牌)"""
         if title:
-            print(f"\n--- {title} ---")
+            self.log(f"\n--- {title} ---")
         for p in self.players:
             public_str = []
             for group in p.public_cards:
@@ -473,26 +482,35 @@ class GameCore:
             pub = " ".join(public_str) if public_str else "(无)"
             tag = " [你]" if p.is_human else ""
             bp = " [爆牌]" if p.baopai else ""
-            print(f"玩家{p.player_id}{tag}{bp}: 明牌 {pub}")
+            self.log(f"玩家{p.player_id}{tag}{bp}: 明牌 {pub}")
             if p.is_human and p.raw_cards:
                 self._show_hand(p)
 
     def _show_hand(self, player):
-        print(f"\n你的手牌 ({len(player.raw_cards)}张):")
-        print(player.hand_display())
+        self.log(f"\n你的手牌 ({len(player.raw_cards)}张):")
+        self.log(player.hand_display())
 
     def _ask_baopai(self, player):
+        """爆牌询问: UI 优先, 否则 CLI"""
+        if self.ui is not None:
+            return self.ui.ask_baopai(player)
         self._show_hand(player)
         ans = self._input(f"玩家 {player.player_id} 听牌了! 是否爆牌? (爆牌后只能胡/招, 档位+1) [y/n]: ")
         return ans.lower() in ("y", "yes", "是", "爆", "1")
 
     def _ask_hu_self(self, player):
+        """自摸胡询问: UI 优先, 否则 CLI"""
+        if self.ui is not None:
+            return self.ui.ask_hu_self(player)
         self._show_hand(player)
         ans = self._input(f"玩家 {player.player_id} 自摸胡牌! 是否胡? [y/n]: ")
         return ans.lower() in ("y", "yes", "是", "胡", "1")
 
     def _ask_hu_other(self, player, discarded):
-        print(f"玩家 {player.player_id} 可以接炮胡 {discarded}! (手牌 {len(player.raw_cards)}张)")
+        """接炮胡询问: UI 优先, 否则 CLI"""
+        if self.ui is not None:
+            return self.ui.ask_hu_other(player, discarded)
+        self.log(f"玩家 {player.player_id} 可以接炮胡 {discarded}! (手牌 {len(player.raw_cards)}张)")
         self._show_hand(player)
         ans = self._input(f"是否胡牌? [y/n]: ")
         return ans.lower() in ("y", "yes", "是", "胡", "1")
@@ -502,7 +520,9 @@ class GameCore:
         多种吃法选择: 显示所有合法吃法, 让玩家选择怎么吃
         返回: 选中的方案(列表) 或 None(不吃/过吃)
         """
-        print(f"\n玩家 {player.player_id} 可以吃 {target} ({source}), 有以下吃法:")
+        if self.ui is not None:
+            return self.ui.ask_chi_plan(player, target, chi_plans, source)
+        self.log(f"\n玩家 {player.player_id} 可以吃 {target} ({source}), 有以下吃法:")
         for i, plan in enumerate(chi_plans):
             pair_str = ", ".join(str(c) for c in plan[0])
             desc = f"  [{i+1}] 用 {pair_str} 吃 {target}"
@@ -511,8 +531,8 @@ class GameCore:
                 desc += f"  (⚠️ 触发比牌: {bi_str})"
             else:
                 desc += "  (无比牌)"
-            print(desc)
-        print("  [0] 不吃 (过吃, 之后这张牌不能再吃)")
+            self.log(desc)
+        self.log("  [0] 不吃 (过吃, 之后这张牌不能再吃)")
 
         while True:
             ans = self._input("请选择吃法 (输入编号): ")
@@ -522,32 +542,34 @@ class GameCore:
                     return None
                 if 1 <= idx <= len(chi_plans):
                     return chi_plans[idx - 1]
-                print("  编号无效, 请重试!")
+                self.log("  编号无效, 请重试!")
             except ValueError:
-                print("  请输入数字编号!")
+                self.log("  请输入数字编号!")
 
     def _ask_discard(self, player):
         """人类玩家选择打哪张牌"""
+        if self.ui is not None:
+            return self.ui.ask_discard(player)
         while True:
             self._show_hand(player)
-            print("选择要打出的牌 (输入组编号, 如 0/1/2...):")
+            self.log("选择要打出的牌 (输入组编号, 如 0/1/2...):")
             ans = self._input("> ")
             try:
                 idx = int(ans)
                 card = player.pick_card_by_index(idx)
                 if card is None:
-                    print("  编号无效, 请重试!")
+                    self.log("  编号无效, 请重试!")
                     continue
                 return player.discard_by_index(idx)
             except ValueError:
-                print("  请输入数字编号!")
+                self.log("  请输入数字编号!")
 
     # ================= 多局运行 =================
     def run(self):
-        print("\n" + "=" * 50)
-        print("        泸州大二 (老八开)")
-        print("=" * 50)
-        print(f"共 {self.total_rounds} 局, 你是玩家 {self.human_id}")
+        self.log("\n" + "=" * 50)
+        self.log("        泸州大二 (老八开)")
+        self.log("=" * 50)
+        self.log(f"共 {self.total_rounds} 局, 你是玩家 {self.human_id}")
 
         for _ in range(self.total_rounds):
             result = self.play_one_round()
@@ -559,19 +581,19 @@ class GameCore:
         self._print_final_result()
 
     def _print_scores(self):
-        print("\n--- 当前积分 ---")
+        self.log("\n--- 当前积分 ---")
         for p in self.players:
-            print(f"玩家 {p.player_id}: {p.total_score} 点")
+            self.log(f"玩家 {p.player_id}: {p.total_score} 点")
 
     def _print_final_result(self):
-        print("\n" + "=" * 50)
-        print("        最终结果")
-        print("=" * 50)
+        self.log("\n" + "=" * 50)
+        self.log("        最终结果")
+        self.log("=" * 50)
         for p in self.players:
-            print(f"玩家 {p.player_id}: {p.total_score} 点  (胡 {p.win_count} 次)")
+            self.log(f"玩家 {p.player_id}: {p.total_score} 点  (胡 {p.win_count} 次)")
         ranked = sorted(self.players, key=lambda p: p.total_score, reverse=True)
-        print(f"\n🏆 总冠军: 玩家 {ranked[0].player_id} ({ranked[0].total_score} 点)")
-        print("=" * 50)
+        self.log(f"\n🏆 总冠军: 玩家 {ranked[0].player_id} ({ranked[0].total_score} 点)")
+        self.log("=" * 50)
 
 
 # --- 测试代码 ---
