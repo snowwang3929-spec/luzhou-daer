@@ -40,6 +40,8 @@ class GameUI:
         self._stack_groups = []      # 叠牌分组: [[Card,...], ...]
         self._drag_from = None       # 拖拽起点: (idx, x, y)
         self._hand_canvas = None
+        self._ghost_items = None     # 浮空牌的 canvas item ids
+        self._ghost_card = None      # 当前浮空的牌
 
         self._build_layout()
 
@@ -55,10 +57,18 @@ class GameUI:
         self.frame_action = tk.LabelFrame(main, text="操作区", bg="#145a32",
                                           fg="#7fffd4", font=("微软雅黑", 12, "bold"))
         self.frame_action.pack(fill="x", pady=4)
+
+        # 操作区顶部: 左侧标题提示, 右侧退出按钮
+        action_top = tk.Frame(self.frame_action, bg="#145a32")
+        action_top.pack(fill="x")
         self.action_var = tk.StringVar(value="等待开始...")
-        tk.Label(self.frame_action, textvariable=self.action_var, bg="#145a32",
-                 fg="white", font=("微软雅黑", 12), wraplength=1000,
-                 justify="center").pack(anchor="center", padx=8, pady=4)
+        tk.Label(action_top, textvariable=self.action_var, bg="#145a32",
+                 fg="white", font=("微软雅黑", 12), wraplength=850,
+                 justify="left").pack(side="left", anchor="w", padx=8, pady=4)
+        self.btn_quit = tk.Button(action_top, text="退出游戏", font=("微软雅黑", 11, "bold"),
+                                  bg="#c0392b", fg="white", command=self._quit_game)
+        self.btn_quit.pack(side="right", padx=8, pady=4)
+
         self.action_buttons = tk.Frame(self.frame_action, bg="#145a32")
         self.action_buttons.pack(fill="x", padx=6, pady=4)
         self._action_btn_widgets = {}
@@ -308,13 +318,79 @@ class GameUI:
         n = len(self.game.bottom_cards)
         self.center_bottom_var.set(f"底牌: {n} 张")
 
-    # ================= 拖拽/点击: 修复版 =================
+    # ================= 拖拽/点击: 浮空跟随 + 靠近吸附 =================
     def _on_card_press(self, event, idx):
-        """按住: 只记录起点, 不重绘(避免绑定失效)"""
+        """按住: 记录起点, 并让牌'浮空'(高亮跟随)"""
         self._drag_from = (idx, event.x_root, event.y_root)
+        if not self._discard_mode:
+            # 理牌模式: 创建浮空效果(画一个跟手的牌)
+            self._create_ghost(idx)
+
+    def _create_ghost(self, idx):
+        """创建浮空牌(画在手牌 canvas 上, 跟随鼠标)"""
+        canvas = self._hand_canvas
+        if canvas is None:
+            return
+        # 清掉旧的
+        self._clear_ghost()
+        card = self._hand_cards[idx]
+        self._ghost_card = card
+        # 定位牌在 canvas 上的当前位置
+        card_w, card_h = 44, 94
+        # 浮空牌画成半透明高亮
+        items = []
+        r = canvas.create_rectangle(0, 0, card_w, card_h,
+                                    fill="#ffe9a8", outline="#e67e22", width=3,
+                                    dash=(4, 2))
+        items.append(r)
+        big_color = "#c0392b" if card.is_red else "#1a1a1a"
+        t = canvas.create_text(card_w / 2, card_h * 0.32, text=card.char,
+                               fill=big_color, font=("微软雅黑", 26, "bold"))
+        items.append(t)
+        t2 = canvas.create_text(card_w / 2, card_h - 8, text=str(card.value),
+                                fill="#aaa", font=("微软雅黑", 7))
+        items.append(t2)
+        self._ghost_items = items
+        # 初始隐藏
+        canvas.itemconfigure(r, state="hidden")
+        canvas.itemconfigure(t, state="hidden")
+        canvas.itemconfigure(t2, state="hidden")
+
+    def _clear_ghost(self):
+        if self._ghost_items and self._hand_canvas:
+            for item in self._ghost_items:
+                try:
+                    self._hand_canvas.delete(item)
+                except Exception:
+                    pass
+        self._ghost_items = None
+        self._ghost_card = None
+
+    def _move_ghost(self, event):
+        """让浮空牌跟随鼠标移动"""
+        if not self._ghost_items or self._hand_canvas is None:
+            return
+        canvas = self._hand_canvas
+        cx = canvas.winfo_rootx()
+        cy = canvas.winfo_rooty()
+        local_x = event.x_root - cx
+        local_y = event.y_root - cy
+        card_w, card_h = 44, 94
+        # 显示并移动到鼠标位置
+        canvas.coords(self._ghost_items[0], local_x, local_y, local_x + card_w, local_y + card_h)
+        canvas.coords(self._ghost_items[1], local_x + card_w / 2, local_y + card_h * 0.32)
+        canvas.coords(self._ghost_items[2], local_x + card_w / 2, local_y + card_h - 8)
+        for item in self._ghost_items:
+            canvas.itemconfigure(item, state="normal")
+        canvas.tag_raise(self._ghost_items[0])
 
     def _on_card_drag(self, event, idx):
-        pass  # 拖动过程不做处理, release 时判断
+        """拖动: 浮空牌跟随鼠标, 并检查是否靠近目标"""
+        if self._drag_from is None:
+            return
+        if self._discard_mode:
+            return
+        self._move_ghost(event)
 
     def _on_card_release(self, event, idx):
         if self._drag_from is None:
@@ -326,13 +402,14 @@ class GameUI:
         dy = event.y_root - sy
 
         if self._discard_mode:
-            # 打牌模式: 点击即打出
+            self._clear_ghost()
             card = self._hand_cards[idx]
             self._finish_wait(("discard", card))
             return
 
         if abs(dx) < 5 and abs(dy) < 5:
             # 点击: 选择/交换
+            self._clear_ghost()
             if self._selected_card_idx is None or self._selected_card_idx == idx:
                 self._selected_card_idx = idx
                 self.append_log(f"已选中第 {idx + 1} 张牌, 可再点一张交换或拖到牌上叠牌")
@@ -341,8 +418,9 @@ class GameUI:
                 self._swap_hand_cards(self._selected_card_idx, idx)
                 self._selected_card_idx = None
         else:
-            # 拖拽: 找目标牌, 叠上去
+            # 拖拽: 找目标牌, 靠近则吸附叠过去
             target = self._find_card_at(event.x_root, event.y_root, start_idx)
+            self._clear_ghost()
             if target is not None and target != start_idx:
                 self._stack_card_on(start_idx, target)
             else:
@@ -359,7 +437,8 @@ class GameUI:
         cy = canvas.winfo_rooty()
         local_x = root_x - cx
         local_y = root_y - cy
-        items = canvas.find_overlapping(local_x - 5, local_y - 5, local_x + 5, local_y + 5)
+        # 扩大查找范围: 靠近牌身就算
+        items = canvas.find_overlapping(local_x - 10, local_y - 10, local_x + 10, local_y + 10)
         for item in items:
             tags = canvas.gettags(item)
             for t in tags:
@@ -371,18 +450,59 @@ class GameUI:
         player = self.game.players[0]
         src_card = self._hand_cards[src_idx]
         dst_card = self._hand_cards[dst_idx]
+
+        # 找到目标组
+        target_group = None
         for g in self._stack_groups:
             if dst_card in g:
-                if src_card not in g:
-                    g.append(src_card)
-                self._sync_stack_groups()
-                self.append_log(f"叠牌: {src_card.char} 叠到 {dst_card.char} 上")
-                self._draw_hand_area(player)
-                return
-        self._stack_groups.append([dst_card, src_card])
+                target_group = g
+                break
+
+        # 最多叠 4 张
+        max_stack = 4
+        if target_group is not None and len(target_group) >= max_stack:
+            self.append_log(f"⚠️ 这摞牌已满 {max_stack} 张, 不能再叠")
+            self._draw_hand_area(player)
+            return
+
+        # 从原组移除 src(如果它在某个组里)
+        new_groups = []
+        for g in self._stack_groups:
+            if src_card in g:
+                remaining = [c for c in g if c != src_card]
+                if remaining:
+                    new_groups.append(remaining)
+            else:
+                new_groups.append(g)
+        self._stack_groups = new_groups
+
+        # 叠到目标组(或新建组)
+        if target_group is not None:
+            target_group = None
+            for g in self._stack_groups:
+                if dst_card in g:
+                    target_group = g
+                    break
+            if target_group is not None:
+                target_group.append(src_card)
+            else:
+                self._stack_groups.append([dst_card, src_card])
+        else:
+            self._stack_groups.append([dst_card, src_card])
+
         self._sync_stack_groups()
         self.append_log(f"叠牌: {src_card.char} 叠到 {dst_card.char} 上")
         self._draw_hand_area(player)
+
+    def _quit_game(self):
+        """退出游戏: 确认后直接结束进程"""
+        if messagebox.askyesno("退出", "确定要退出游戏吗?"):
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            import os
+            os._exit(0)
 
     def _swap_hand_cards(self, i, j):
         player = self.game.players[0]
