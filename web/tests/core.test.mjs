@@ -214,6 +214,37 @@ test('rule_fixes: 0息听牌不算听、坎+将可招胡、占满4张死牌不�
   assert.equal(pDead.isReady(), false);
 });
 
+test('held_kan_locked: 手中暗坎(3张同牌)不可拆开凑听牌/爆牌/胡牌', () => {
+  // 还原实战截图牌型：壹贰叁 + 二七十 + 三 + 四四四(暗坎) + 肆肆 + 伍伍伍(暗坎) + 陆 + 五 + 捌玖拾 (共20张)
+  const p = new Player(1);
+  p.receiveCards([
+    ...cards([1, 2, 3], true),
+    ...cards([2, 7, 10], false),
+    new Card(3, false),
+    ...cards([4, 4, 4], false),
+    ...cards([4, 4], true),
+    ...cards([5, 5, 5], true),
+    new Card(6, true),
+    new Card(5, false),
+    ...cards([8, 9, 10], true),
+  ]);
+  p.sortHand();
+  assert.equal(p.rawCards.length, 20);
+  // 不能拆暗坎四四四/伍伍伍去判听牌或胡小五
+  assert.equal(p.isReady(), false);
+  assert.equal(p.checkHu(new Card(5, false))[0], false);
+
+  // 但原有对子 + 胡牌张凑第3张（并非原手暗坎）仍可正常拆入顺子
+  const pubHigh = [positivePublic()[0], positivePublic()[4], positivePublic()[5], positivePublic()[1]];
+  const pPair = makePlayer([4, 4, 2, 3, 3, 5, 5, 6], true, pubHigh);
+  const winFour = new Card(4, true);
+  assert.equal(pPair.checkHu(winFour)[0], true);
+
+  // 手持暗坎四四四 + 三五（无将），来第4张小四不能拆坎或把第4张并入三四五而不按招牌胡
+  const pKan4 = makePlayer([4, 4, 4, 3, 5], false, positivePublic().slice(0, 5));
+  assert.equal(pKan4.checkHu(new Card(4, false))[0], false);
+});
+
 // ============================================================
 // 4. 优先级、爆牌限制、废牌归属与多隆补牌 (test_game_priority / test_discard_piles)
 // ============================================================

@@ -99,12 +99,35 @@ function iterOptions(firstIdx, counts, stillNeedPair, winningFace) {
   return options;
 }
 
+function extractLockedKans(counts, winningFaceIdx) {
+  // 手中原有 3 张完全相同的牌构成暗坎，胡牌拆牌时绝不可拆开
+  const lockedFaces = [];
+  let lockedXi = 0;
+  for (let i = 0; i < 20; i++) {
+    const preCount = counts[i] - (i === winningFaceIdx ? 1 : 0);
+    if (preCount === 3) {
+      counts[i] -= 3;
+      const v = (i >> 1) + 1;
+      const u = (i & 1) === 1;
+      const xi = kanXi(v, u);
+      lockedFaces.push([i, xi]);
+      lockedXi += xi;
+    }
+  }
+  return [lockedFaces, lockedXi];
+}
+
 export function bestLiveXiSplit(handCards, needPair, winningCard = null) {
   if (handCards.length % 3 !== (needPair ? 2 : 0)) {
     return [false, 0];
   }
   const counts = countsOf(handCards);
   const winningFace = winningTripletFace(handCards, counts, winningCard);
+  const winIdx =
+    winningCard && handCards.includes(winningCard)
+      ? faceIndexOf(winningCard.value, winningCard.isUpper)
+      : -1;
+  const [, lockedXi] = extractLockedKans(counts, winIdx);
   const memo = new Map();
 
   function dfs(cnt, stillNeedPair) {
@@ -133,7 +156,8 @@ export function bestLiveXiSplit(handCards, needPair, winningCard = null) {
     return res;
   }
 
-  return dfs(counts, Boolean(needPair));
+  const [ok, xi] = dfs(counts, Boolean(needPair));
+  return ok ? [true, xi + lockedXi] : [false, 0];
 }
 
 export function bestLiveXiSplitWithPlan(
@@ -147,6 +171,11 @@ export function bestLiveXiSplitWithPlan(
   }
   const counts = countsOf(handCards);
   const winningFace = winningTripletFace(handCards, counts, winningCard);
+  const winIdx =
+    winningCard && handCards.includes(winningCard)
+      ? faceIndexOf(winningCard.value, winningCard.isUpper)
+      : -1;
+  const [lockedFaces, lockedXi] = extractLockedKans(counts, winIdx);
   const memo = new Map();
 
   function dfs(cnt, stillNeedPair) {
@@ -182,12 +211,17 @@ export function bestLiveXiSplitWithPlan(
   for (const card of handCards) {
     available[faceIndexOf(card.value, card.isUpper)].push(card);
   }
-  const groups = faceGroups.map(([kind, faces, groupXi]) => ({
+  const lockedGroups = lockedFaces.map(([f, groupXi]) => ({
+    kind: '坎',
+    cards: [available[f].pop(), available[f].pop(), available[f].pop()],
+    xi: groupXi,
+  }));
+  const solvedGroups = faceGroups.map(([kind, faces, groupXi]) => ({
     kind,
     cards: faces.map((f) => available[f].pop()),
     xi: groupXi,
   }));
-  return [true, xi, groups];
+  return [true, xi + lockedXi, [...lockedGroups, ...solvedGroups]];
 }
 
 export function needPairOf(publicGroups) {
@@ -226,7 +260,7 @@ export function isReady(handCards, publicGroups) {
       const idx = faceIndexOf(v, u);
       if (knownCounts[idx] >= 4) continue;
       const stub = new CardStub(v, u);
-      // 1) 手中有坎(3张)，第4张凑成招牌胡
+      // 1) 手中有坎(3张)，第4张只能凑成招牌胡（不可拆坎或当单张吃顺）
       if (handCounts[idx] === 3) {
         let removed = 0;
         const remaining = [];
@@ -244,6 +278,7 @@ export function isReady(handCards, publicGroups) {
             return true;
           }
         }
+        continue;
       }
       // 2) 待牌直接加入手牌拆分（原有对子 + 待牌按碰计息）
       const [ok, liveXi] = bestLiveXiSplit([...handCards, stub], needPair, stub);

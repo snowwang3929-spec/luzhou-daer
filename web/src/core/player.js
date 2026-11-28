@@ -236,7 +236,7 @@ export class Player {
       return [totalXi >= MIN_HU_XI, totalXi, liveXi, null];
     }
 
-    // 接炮/摸牌胡 - 方案A: 凑招牌
+    // 接炮/摸牌胡 - 方案A: 手中有坎时，第4张只能凑成招牌胡（不能拆坎）
     if (this.checkZhao(targetCard)) {
       let removed = 0;
       const remaining = [];
@@ -248,13 +248,10 @@ export class Player {
         }
       }
       const [ok, liveXi] = bestLiveXiSplit(remaining, true);
-      if (ok) {
-        const zhaoXi = getSameCardScore(targetCard.isUpper, isRedValue(targetCard.value), 2);
-        const totalXi = this.calculateDeadXi() + zhaoXi + liveXi;
-        if (totalXi >= MIN_HU_XI) {
-          return [true, totalXi, liveXi, null];
-        }
-      }
+      if (!ok) return [false, 0, 0, null];
+      const zhaoXi = getSameCardScore(targetCard.isUpper, isRedValue(targetCard.value), 2);
+      const totalXi = this.calculateDeadXi() + zhaoXi + liveXi;
+      return [totalXi >= MIN_HU_XI, totalXi, liveXi, null];
     }
 
     // 方案B: 直接加入手牌一起拆
@@ -338,8 +335,9 @@ export class Player {
         const cards = [...same, targetCard];
         const group = { kind: '招牌', cards, xi: getGroupXi('招牌', cards) };
         contexts.push([remaining, true, [...publicGroups, group]]);
+      } else {
+        contexts.push([[...this.rawCards, targetCard], this.hasFourGroup(), publicGroups]);
       }
-      contexts.push([[...this.rawCards, targetCard], this.hasFourGroup(), publicGroups]);
     }
 
     const redCount = this.countRedAll(targetCard);

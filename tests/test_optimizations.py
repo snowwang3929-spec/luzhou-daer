@@ -130,6 +130,31 @@ class RuleFixTests(unittest.TestCase):
         self.assertIs(entry["winning_card"], target)
         self.assertEqual(sum(g["xi"] for g in entry["groups"]), entry["xi"])
 
+    def test_held_kan_cannot_be_split_for_ready_or_hu(self):
+        # 实战回归：手握暗坎 四四四 与 伍伍伍，不能拆坎去凑 三四五 / 四四肆 / 肆伍陆 听牌或天胡
+        player = Player(1)
+        player.receive_cards(
+            cards((1, 2, 3), True)
+            + cards((2, 7, 10), False)
+            + [Card(3, False)]
+            + cards((4, 4, 4), False)
+            + cards((4, 4), True)
+            + cards((5, 5, 5), True)
+            + [Card(6, True), Card(5, False)]
+            + cards((8, 9, 10), True)
+        )
+        player.sort_hand()
+        self.assertEqual(len(player.raw_cards), 20)
+        self.assertFalse(player.is_ready())
+        self.assertFalse(player.check_hu(Card(5, False))[0])
+
+        # 手握暗坎四四四 + 三五（无将），来第4张小四只能走招牌胡（需要一对将），不可当单张并入三四五
+        p_kan4 = Player(1)
+        p_kan4.public_cards = positive_public()[:-1]
+        p_kan4.receive_cards(cards((4, 4, 4, 3, 5), False))
+        p_kan4.sort_hand()
+        self.assertFalse(p_kan4.check_hu(Card(4, False))[0])
+
 
 class SmartAIChiAndCoachTests(unittest.TestCase):
     def test_counting_ai_declines_chi_that_destroys_high_xi_ready_hand(self):

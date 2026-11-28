@@ -78,17 +78,41 @@ def _consume_faces(cnt, faces):
     return tuple(sorted(remaining.items()))
 
 
+def _extract_locked_kans(counts, winning_card_face):
+    """手中原有 3 张同牌构成暗坎，胡牌拆牌时绝不可拆开。"""
+    remaining = counts.copy()
+    locked = []
+    locked_xi = 0
+    for face, n in sorted(counts.items()):
+        pre_n = n - (1 if face == winning_card_face else 0)
+        if pre_n == 3:
+            remaining[face] -= 3
+            if remaining[face] == 0:
+                del remaining[face]
+            xi = _kan_xi(face[0], face[1])
+            locked.append((face, xi))
+            locked_xi += xi
+    return remaining, locked, locked_xi
+
+
 def best_live_xi_split(hand_cards, need_pair, winning_card=None):
     """
     核心递归拆分: 把暗牌(手牌)拆成 面子(3张组) [+ 1对将]
     返回: (能否完整拆分, 最大活息)
-      - 原有三张同牌按坎，原有对子 + winning_card 按碰计息
+      - 手中原有三张同牌(暗坎)锁定不可拆，按坎计息；原有对子 + winning_card 按碰计息
       - 普通顺子/大小搭/对子 计 0 息
     """
     counts = _counts_of(hand_cards)
     winning_face = _winning_triplet_face(hand_cards, counts, winning_card)
+    winning_card_face = (
+        (winning_card.value, winning_card.is_upper)
+        if winning_card is not None and any(card is winning_card for card in hand_cards)
+        else None
+    )
     if len(hand_cards) % 3 != (2 if need_pair else 0):
         return False, 0
+
+    rem_counts, _, locked_xi = _extract_locked_kans(counts, winning_card_face)
 
     @lru_cache(maxsize=None)
     def dfs(state, still_need_pair):
@@ -102,15 +126,23 @@ def best_live_xi_split(hand_cards, need_pair, winning_card=None):
                 best_ok, best_xi = True, xi + group_xi
         return best_ok, best_xi
 
-    return dfs(tuple(sorted(counts.items())), need_pair)
+    ok, xi = dfs(tuple(sorted(rem_counts.items())), need_pair)
+    return (True, xi + locked_xi) if ok else (False, 0)
 
 
 def best_live_xi_split_with_plan(hand_cards, need_pair, require_all_xi=False, winning_card=None):
-    """返回最大活息及实际分组；全胡子模式仅豁免招/隆所需的一对将。"""
+    """返回最大活息及实际分组；锁定暗坎不可拆；全胡子模式仅豁免招/隆所需的一对将。"""
     counts = _counts_of(hand_cards)
     winning_face = _winning_triplet_face(hand_cards, counts, winning_card)
+    winning_card_face = (
+        (winning_card.value, winning_card.is_upper)
+        if winning_card is not None and any(card is winning_card for card in hand_cards)
+        else None
+    )
     if len(hand_cards) % 3 != (2 if need_pair else 0):
         return False, 0, []
+
+    rem_counts, locked_kans, locked_xi = _extract_locked_kans(counts, winning_card_face)
 
     @lru_cache(maxsize=None)
     def dfs(state, still_need_pair):
@@ -126,15 +158,17 @@ def best_live_xi_split_with_plan(hand_cards, need_pair, require_all_xi=False, wi
                 best = (True, xi + group_xi, ((kind, faces, group_xi),) + groups)
         return best
 
-    ok, xi, face_groups = dfs(tuple(sorted(counts.items())), need_pair)
+    ok, xi, face_groups = dfs(tuple(sorted(rem_counts.items())), need_pair)
     if not ok:
         return False, 0, []
     available = {}
     for card in hand_cards:
         available.setdefault((card.value, card.is_upper), []).append(card)
-    groups = [{"kind": kind, "cards": [available[face].pop() for face in faces], "xi": group_xi}
-              for kind, faces, group_xi in face_groups]
-    return True, xi, groups
+    locked_groups = [{"kind": "坎", "cards": [available[face].pop() for _ in range(3)], "xi": group_xi}
+                     for face, group_xi in locked_kans]
+    groups = locked_groups + [{"kind": kind, "cards": [available[face].pop() for face in faces], "xi": group_xi}
+                              for kind, faces, group_xi in face_groups]
+    return True, xi + locked_xi, groups
 
 
 def need_pair_of(public_groups):
@@ -167,7 +201,7 @@ def is_ready(hand_cards, public_groups):
             if known_counts[(v, u)] >= 4:
                 continue
             stub = CardStub(v, u)
-            # 1) 手中有坎(3张)，第4张凑成招牌胡
+            # 1) 手中有坎(3张)，第4张只能凑成招牌胡（不可拆坎或当单张吃顺）
             if hand_counts[(v, u)] == 3:
                 removed = 0
                 remaining = []
@@ -181,6 +215,7 @@ def is_ready(hand_cards, public_groups):
                     zhao_xi = rules.SAME_CARDS_SCORE[(u, v in (2, 7, 10))][2]
                     if dead_xi + zhao_xi + live_xi >= rules.MIN_HU_XI:
                         return True
+                continue
             # 2) 待牌直接加入手牌拆分（原有对子 + 待牌按碰计息）
             ok, live_xi = best_live_xi_split(hand_cards + [stub], need_pair, winning_card=stub)
             if ok and dead_xi + live_xi >= rules.MIN_HU_XI:

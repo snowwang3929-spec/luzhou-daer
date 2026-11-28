@@ -197,10 +197,9 @@ class Player:
             return total_xi >= rules.MIN_HU_XI, total_xi, live_xi, None
 
         # ---- 接炮胡 ----
-        # 尝试方案A: 打出牌与手牌3张凑成新招牌(4张组)
+        # 方案A: 手中有坎时，第4张只能凑成招牌胡（不能拆坎）
         if self.check_zhao(target_card):
             temp_cards = list(self.raw_cards)
-            # 移除3张与target相同的牌(作为新招牌)
             removed = 0
             remaining = []
             for c in temp_cards:
@@ -208,16 +207,14 @@ class Player:
                     removed += 1
                 else:
                     remaining.append(c)
-            need_pair = self.has_four_group() or True  # 有招牌/隆牌就需要将
-            ok, live_xi = hu_check.best_live_xi_split(remaining, need_pair)
-            if ok:
-                dead_xi = self.calculate_dead_xi()
-                # 新招牌的息数
-                sample = target_card
-                dead_xi += rules.SAME_CARDS_SCORE[(sample.is_upper, sample.value in [2, 7, 10])][2]
-                total_xi = dead_xi + live_xi
-                if total_xi >= rules.MIN_HU_XI:
-                    return True, total_xi, live_xi, None
+            ok, live_xi = hu_check.best_live_xi_split(remaining, True)
+            if not ok:
+                return False, 0, 0, None
+            dead_xi = self.calculate_dead_xi()
+            sample = target_card
+            dead_xi += rules.SAME_CARDS_SCORE[(sample.is_upper, sample.value in [2, 7, 10])][2]
+            total_xi = dead_xi + live_xi
+            return total_xi >= rules.MIN_HU_XI, total_xi, live_xi, None
 
         # 尝试方案B: 打出牌直接加入手牌一起拆
         cards = list(self.raw_cards)
@@ -280,7 +277,7 @@ class Player:
             remaining = [card for card in self.raw_cards if (card.value, card.is_upper) not in long_faces]
             contexts.append((remaining, self.has_four_group() or bool(long_faces), fixed_groups))
         else:
-            # 第四张与手中坎形成招；这组与明牌一起参与两项加档判定。
+            # 第四张与手中坎形成招；这组与明牌一起参与两项加档判定，不可拆坎按普通牌拆。
             if self.check_zhao(target_card):
                 same = [card for card in self.raw_cards
                         if card.value == target_card.value and card.is_upper == target_card.is_upper][:3]
@@ -289,7 +286,8 @@ class Player:
                 cards = same + [target_card]
                 group = {"kind": "招牌", "cards": cards, "xi": rules.get_group_xi("招牌", cards)}
                 contexts.append((remaining, True, public_groups + [group]))
-            contexts.append((list(self.raw_cards) + [target_card], self.has_four_group(), public_groups))
+            else:
+                contexts.append((list(self.raw_cards) + [target_card], self.has_four_group(), public_groups))
 
         red_count = self.count_red_all(target_card)
         candidates = []

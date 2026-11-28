@@ -1,5 +1,5 @@
 // 每次发布新版本时递增 CACHE_VERSION，手机联网打开后会自动提示更新
-const CACHE_VERSION = 'luzhou-daer-v1.0.0';
+const CACHE_VERSION = 'luzhou-daer-v1.0.1';
 
 const CORE_ASSETS = [
   './',
