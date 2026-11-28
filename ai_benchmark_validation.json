@@ -1,0 +1,31 @@
+{
+  "seeds": 100,
+  "start_seed": 1000,
+  "games": 600,
+  "rounds_without_hu": 63,
+  "elapsed_seconds": 53.242,
+  "policies": {
+    "counting": {
+      "player_rounds": 900,
+      "score": 1081,
+      "wins": 334,
+      "average_score": 1.2011,
+      "win_rate": 0.3711,
+      "decisions": 2915,
+      "average_decision_ms": 17.068,
+      "p95_decision_ms": 38.854,
+      "max_decision_ms": 110.082
+    },
+    "legacy": {
+      "player_rounds": 900,
+      "score": -1081,
+      "wins": 203,
+      "average_score": -1.2011,
+      "win_rate": 0.2256,
+      "decisions": 3068,
+      "average_decision_ms": 0.053,
+      "p95_decision_ms": 0.093,
+      "max_decision_ms": 0.262
+    }
+  }
+}

@@ -12,11 +12,21 @@ class Player:
         self.baopai = False      # 是否爆牌
         self.total_score = 0     # 多局累计积分
         self.win_count = 0       # 累计胡牌次数
-        self.passed_chi = set()  # 过吃的牌: (value, is_upper) 集合, 之后不能再吃
+        self.passed_chi = set()  # 本局打出/过吃的牌面: (value, is_upper)，禁止再吃，不影响胡
 
     # ================= 基础牌操作 =================
     def receive_cards(self, cards):
         self.raw_cards = cards
+
+    def copy_for_analysis(self):
+        """复制牌局判断需要的状态，保留每张实体牌的身份。"""
+        copy = Player(self.player_id)
+        copy.raw_cards = list(self.raw_cards)
+        copy.hand_matrix = [list(group) for group in self.hand_matrix]
+        copy.public_cards = [list(group) for group in self.public_cards]
+        copy.baopai = self.baopai
+        copy.passed_chi = set(self.passed_chi)
+        return copy
 
     def sort_hand(self):
         card_groups = {}
@@ -48,6 +58,13 @@ class Player:
         self.raw_cards.append(new_card)
         self.sort_hand()
 
+    def discard_card(self, card):
+        """从手牌打出，并立刻记录该牌面本局不能再吃。"""
+        self.raw_cards.remove(card)
+        self.add_passed_chi(card)
+        self.sort_hand()
+        return card
+
     def discard_worst_card(self):
         """打出废牌(增加防崩溃的空指针安全锁)"""
         if not self.hand_matrix:
@@ -57,28 +74,19 @@ class Player:
         single_cards = [col[0] for col in self.hand_matrix if len(col) == 1]
         if single_cards:
             worst = min(single_cards, key=lambda c: self._card_value(c))
-            self.raw_cards.remove(worst)
-            self.sort_hand()
-            return worst
+            return self.discard_card(worst)
 
         # 2. 有对子: 看对子是否值得保留(能作将/等碰)
         pair_cols = [col for col in self.hand_matrix if len(col) == 2]
         if pair_cols:
-            # 如果已经有4张组(需要将), 保留一对作将
-            if self.has_four_group():
-                # 找搭子价值最低的对子拆一张
-                worst_pair = min(pair_cols, key=lambda col: self._card_value(col[0]))
-                card = worst_pair[0]
-                self.raw_cards.remove(card)
-                self.sort_hand()
-                return card
-            else:
-                # 无4张组: 对子可以作将也可以碰, 先拆搭子价值最低的
-                worst_pair = min(pair_cols, key=lambda col: self._card_value(col[0]))
-                card = worst_pair[0]
-                self.raw_cards.remove(card)
-                self.sort_hand()
-                return card
+            # 已有4张组且只剩唯一一对将时，如果手里还有其他可打牌则尽量留住将牌
+            if self.has_four_group() and len(pair_cols) == 1:
+                other_cols = [col for col in self.hand_matrix if col is not pair_cols[0]]
+                if other_cols:
+                    worst_other = min(other_cols, key=lambda col: self._card_value(col[0]))
+                    return self.discard_card(worst_other[0])
+            worst_pair = min(pair_cols, key=lambda col: self._card_value(col[0]))
+            return self.discard_card(worst_pair[0])
 
         # 3. 有坎(3张): 优先保留(可以做招), 打其他牌
         for column in self.hand_matrix:
@@ -87,21 +95,15 @@ class Player:
                 for other in self.hand_matrix:
                     if other is not column and len(other) < 3:
                         card = other[0]
-                        self.raw_cards.remove(card)
-                        self.sort_hand()
-                        return card
+                        return self.discard_card(card)
                 # 全是坎: 打搭子价值最低的坎
                 worst_col = min(self.hand_matrix, key=lambda col: self._card_value(col[0]))
                 card = worst_col[0]
-                self.raw_cards.remove(card)
-                self.sort_hand()
-                return card
+                return self.discard_card(card)
 
         # 4. 兜底
         worst_card = self.hand_matrix[0][0]
-        self.raw_cards.remove(worst_card)
-        self.sort_hand()
-        return worst_card
+        return self.discard_card(worst_card)
 
     def _card_value(self, card):
         """
@@ -160,7 +162,7 @@ class Player:
         """
         胡牌判定:
           target_card=None -> 自摸/天胡(当前手牌直接拆)
-          target_card=牌  -> 接炮(打出的牌可以:
+          target_card=牌  -> 自摸/接炮的胡牌张(不在原手牌里，可以:
                               a. 与手牌3张凑成新招牌(4张组, 需要对子)
                               b. 直接加入手牌一起拆(碰/吃的情况)
                               )
@@ -221,7 +223,7 @@ class Player:
         cards = list(self.raw_cards)
         cards.append(target_card)
         need_pair = self.has_four_group()
-        ok, live_xi = hu_check.best_live_xi_split(cards, need_pair)
+        ok, live_xi = hu_check.best_live_xi_split(cards, need_pair, winning_card=target_card)
         if not ok:
             return False, 0, 0, None
         dead_xi = self.calculate_dead_xi()
@@ -229,44 +231,109 @@ class Player:
         return total_xi >= rules.MIN_HU_XI, total_xi, live_xi, None
 
     def is_ready(self):
-        """听牌检测: 差一张就能胡"""
+        """听牌检测: 差一张就能达到起胡息并胡牌"""
         return hu_check.is_ready(self.raw_cards, self.public_cards)
+
+    def get_waiting_details(self, public_state=None):
+        """返回当前手牌所有有效听牌明细: [(value, upper, unseen, xi, tier, points), ...]"""
+        from card import Card
+        known = {}
+        for card in self.raw_cards:
+            face = (card.value, card.is_upper)
+            known[face] = known.get(face, 0) + 1
+        for group in self.public_cards:
+            for card in group[1:]:
+                face = (card.value, card.is_upper)
+                known[face] = known.get(face, 0) + 1
+        waits = []
+        for value in range(1, 11):
+            for upper in (False, True):
+                remaining = (public_state.unseen(value, upper)
+                             if public_state is not None else max(0, 4 - known.get((value, upper), 0)))
+                if remaining <= 0:
+                    continue
+                target = Card(value, upper)
+                if not self.check_hu(target)[0]:
+                    continue
+                scoring = self.get_hu_scoring(target)
+                points = rules.TIER_TO_POINTS[scoring["tier"]]
+                waits.append((value, upper, remaining, scoring["xi"], scoring["tier"], points))
+        return waits
+
+    def get_hu_scoring(self, target_card=None, tianhu=False):
+        """按真实胡牌分组计算两项加档，选取最终档位最高的合法拆法。"""
+        from collections import Counter
+
+        counts = Counter((card.value, card.is_upper) for card in self.raw_cards)
+        # 坎必须在胡牌前已经持有，胡牌张与原有对子凑成三张不算坎。
+        has_held_kan = any(n >= 3 for n in counts.values())
+        public_groups = [{"kind": group[0], "cards": list(group[1:]),
+                          "xi": rules.get_group_xi(group[0], group[1:])}
+                         for group in self.public_cards]
+        contexts = []
+        if target_card is None:
+            long_faces = {face for face, n in counts.items() if n == 4}
+            fixed_groups = public_groups[:]
+            for face in sorted(long_faces):
+                cards = [card for card in self.raw_cards if (card.value, card.is_upper) == face]
+                fixed_groups.append({"kind": "隆牌", "cards": cards, "xi": rules.get_group_xi("隆牌", cards)})
+            remaining = [card for card in self.raw_cards if (card.value, card.is_upper) not in long_faces]
+            contexts.append((remaining, self.has_four_group() or bool(long_faces), fixed_groups))
+        else:
+            # 第四张与手中坎形成招；这组与明牌一起参与两项加档判定。
+            if self.check_zhao(target_card):
+                same = [card for card in self.raw_cards
+                        if card.value == target_card.value and card.is_upper == target_card.is_upper][:3]
+                removed = {id(card) for card in same}
+                remaining = [card for card in self.raw_cards if id(card) not in removed]
+                cards = same + [target_card]
+                group = {"kind": "招牌", "cards": cards, "xi": rules.get_group_xi("招牌", cards)}
+                contexts.append((remaining, True, public_groups + [group]))
+            contexts.append((list(self.raw_cards) + [target_card], self.has_four_group(), public_groups))
+
+        red_count = self.count_red_all(target_card)
+        candidates = []
+        for hand, need_pair, fixed_groups in contexts:
+            dead_xi = sum(group["xi"] for group in fixed_groups)
+            no_kan_zhao_long = not has_held_kan and not any(
+                group["kind"] in ("招牌", "隆牌") for group in fixed_groups)
+            fixed_all_xi = all(group["xi"] > 0 for group in fixed_groups)
+            for require_all_xi in (False, True):
+                if require_all_xi and not fixed_all_xi:
+                    continue
+                ok, live_xi, groups = hu_check.best_live_xi_split_with_plan(
+                    hand, need_pair, require_all_xi, winning_card=target_card)
+                if not ok or dead_xi + live_xi < rules.MIN_HU_XI:
+                    continue
+                all_have_xi = fixed_all_xi and all(group["xi"] > 0 or group["kind"] == "将" for group in groups)
+                xi = dead_xi + live_xi
+                tier = rules.get_final_tier(xi, red_count, baopai=self.baopai, tianhu=tianhu,
+                                            no_kan_zhao_long=no_kan_zhao_long, all_have_xi=all_have_xi)
+                candidates.append({"xi": xi, "live_xi": live_xi, "tier": tier,
+                                   "no_kan_zhao_long": no_kan_zhao_long, "all_have_xi": all_have_xi,
+                                   "groups": fixed_groups + groups})
+        if not candidates:
+            raise ValueError("当前牌型不能胡牌，无法计算档位")
+        return max(candidates, key=lambda result: (result["tier"], result["xi"], result["all_have_xi"]))
 
     # ================= 息数计算 =================
     def calculate_dead_xi(self):
         """死息 = 明牌(吃/碰/招/隆/比牌)的息数之和(不含手牌)"""
-        total_xi = 0
-        for group in self.public_cards:
-            action_type = group[0]
-            cards = group[1:]
-            sample_c = cards[0]
-            is_upper = sample_c.is_upper
-            is_red = sample_c.value in [2, 7, 10]
+        return sum(rules.get_group_xi(group[0], group[1:]) for group in self.public_cards)
 
-            if action_type in ["吃牌", "比牌"]:
-                vals = sorted([c.value for c in cards])
-                all_same_case = all(c.is_upper == is_upper for c in cards)
-                if all_same_case:
-                    if vals == [1, 2, 3]:
-                        total_xi += rules.SEQUENCE_SCORE["big_123"] if is_upper else rules.SEQUENCE_SCORE["small_123"]
-                    elif set(vals) == {2, 7, 10}:
-                        total_xi += rules.SEQUENCE_SCORE["big_2710"] if is_upper else rules.SEQUENCE_SCORE["small_2710"]
-            elif action_type in ["碰牌", "招牌", "隆牌"]:
-                idx_map = {"碰牌": 0, "招牌": 2, "隆牌": 3}
-                idx = idx_map[action_type]
-                total_xi += rules.SAME_CARDS_SCORE[(is_upper, is_red)][idx]
+    def calculate_hand_kan_xi(self):
+        """手牌中暗坎的息数之和"""
+        total_xi = 0
+        for column in self.hand_matrix:
+            if len(column) == 3:
+                sample_c = column[0]
+                is_red = sample_c.value in (2, 7, 10)
+                total_xi += rules.SAME_CARDS_SCORE[(sample_c.is_upper, is_red)][1]
         return total_xi
 
     def calculate_current_xi(self):
         """当前总息 = 死息(明牌) + 手牌中坎的息(保守估算)"""
-        total_xi = self.calculate_dead_xi()
-        for column in self.hand_matrix:
-            if len(column) == 3:
-                sample_c = column[0]
-                is_upper = sample_c.is_upper
-                is_red = sample_c.value in [2, 7, 10]
-                total_xi += rules.SAME_CARDS_SCORE[(is_upper, is_red)][1]
-        return total_xi
+        return self.calculate_dead_xi() + self.calculate_hand_kan_xi()
 
     # ================= 红字统计 =================
     def count_red_all(self, target_card=None):
@@ -280,6 +347,8 @@ class Player:
 
     # ================= 碰牌 =================
     def check_peng(self, target_card):
+        if self.baopai:
+            return False
         target_key = f"{target_card.is_upper}_{target_card.value}"
         for column in self.hand_matrix:
             if len(column) >= 2:
@@ -294,6 +363,8 @@ class Player:
           - 接炮碰: 手牌中拿2张 + 别人打出的1张
           - 自碰:   手牌中摸的1张 + 原有2张 (target 也在手牌中, 共3张)
         """
+        if self.baopai:
+            raise ValueError("爆牌后不能碰牌，只能胡牌或招牌")
         same = [c for c in self.raw_cards
                 if c.value == target_card.value and c.is_upper == target_card.is_upper]
         if len(same) >= 3:
@@ -312,22 +383,25 @@ class Player:
 
     # ================= 隆牌(开局/摸牌凑4张) =================
     def action_long(self):
-        """开局动作: 扫描手牌, 4张一样直接扣下作为隆牌"""
-        long_found = False
+        """开局动作: 扫描手牌, 4张一样直接扣下作为隆牌，返回本次扣下的隆牌组数"""
+        long_count = 0
         for column in list(self.hand_matrix):
             if len(column) == 4:
                 extracted_cards = [column.pop(0) for _ in range(4)]
                 for c in extracted_cards:
                     self.raw_cards.remove(c)
                 self.public_cards.append(["隆牌"] + extracted_cards)
-                long_found = True
+                long_count += 1
                 group_str = [str(c) for c in extracted_cards]
                 print(f"    🀄 [上电自检] 玩家 {self.player_id} 开局天降隆牌, 暗扣了: [{', '.join(group_str)}]")
-        if long_found:
+        if long_count:
             self.sort_hand()
+        return long_count
 
     def check_self_long(self):
         """检测能否自隆(手里已有4张一样的)"""
+        if self.baopai:
+            return False
         for column in self.hand_matrix:
             if len(column) == 4:
                 return True
@@ -335,13 +409,15 @@ class Player:
 
     def check_self_long_with(self, new_card):
         """摸牌后自隆检测: 手牌里已有3张与摸到的牌一样的(凑成4张)"""
-        return self.check_zhao(new_card)
+        return not self.baopai and self.check_zhao(new_card)
 
     def action_self_long_with(self, new_card):
         """
         摸牌后自隆: 摸到的牌(不进手牌) + 手牌3张 = 4张扣下
         注意: new_card 不在手牌中, 只有手牌里的3张被移除
         """
+        if self.baopai:
+            raise ValueError("爆牌后不能隆牌，只能胡牌或招牌")
         same = [c for c in self.raw_cards
                 if c.value == new_card.value and c.is_upper == new_card.is_upper]
         used = same[:3] + [new_card]
@@ -355,6 +431,8 @@ class Player:
 
     def action_self_long(self):
         """自隆: 摸到第4张, 4张一起扣下(不用打牌)"""
+        if self.baopai:
+            raise ValueError("爆牌后不能隆牌，只能胡牌或招牌")
         for column in list(self.hand_matrix):
             if len(column) == 4:
                 extracted_cards = [column.pop(0) for _ in range(4)]
@@ -380,8 +458,8 @@ class Player:
 
     def action_zhao(self, target_card):
         """
-        执行招牌: 手牌中3张(坎) + 打出的第4张 = 4张明牌
-        注: 招牌只发生在"接别人打出的第4张"时, target 不在手牌中
+        执行招牌: 手牌中3张(坎) + 摸到或别人打出的第4张 = 4张明牌
+        注: 摸到或接打的 target 都不在手牌中，只移除手牌中的3张
         """
         same = [c for c in self.raw_cards
                 if c.value == target_card.value and c.is_upper == target_card.is_upper]
@@ -397,17 +475,17 @@ class Player:
     def should_discard_after_zhao(self):
         """
         招牌后是否需要打一张牌:
-          - 第一招必打一张
-          - 第二招及以后不用打
+          - 第一招(且此前无开局隆牌，即第1组四张)必打一张
+          - 第二招及以后(或已有开局隆牌，总四张组 >= 2)不用打
           - 爆牌后: 连第一招都不用打
         """
         if self.baopai:
             return False
-        return self.count_zhao() == 1  # 刚招完(第1个招)要打牌
+        return (self.count_zhao() + self.count_long()) == 1
 
     # ================= 吃牌 =================
     def add_passed_chi(self, target_card):
-        """记录过吃的牌: 玩家曾经可以吃但没吃, 之后这张牌不能再吃"""
+        """记录自己打出的牌，或已轮到自己判断吃却未吃的牌；胡不受影响。"""
         self.passed_chi.add((target_card.value, target_card.is_upper))
 
     def is_chi_passed(self, target_card):
@@ -418,6 +496,8 @@ class Player:
         """返回所有合法的吃牌方案(含比牌), 每个方案 = [吃的两张, (比牌三张)?]
         注意: 过吃的牌不能再吃 (除非胡)
         规则: 一坎(3张完全相同的牌)不能拆开去组成吃牌"""
+        if self.baopai:
+            return []
         # 过牌检查: 这张牌已经过吃过了 → 不能再吃
         if self.is_chi_passed(target_card):
             return []
@@ -488,8 +568,7 @@ class Player:
                 temp_hand_for_bi.remove(t_hand)
 
                 bi_pairs = get_chi_pairs(temp_hand_for_bi, t_hand, kan_ids)
-                if bi_pairs:
-                    bi_pair = bi_pairs[0]
+                for bi_pair in bi_pairs:
                     valid_plans.append([pair, [t_hand, bi_pair[0], bi_pair[1]]])
 
         return valid_plans
@@ -499,16 +578,21 @@ class Player:
         plans = self.check_chi_all(target_card)
         return plans[0] if plans else None
 
-    def action_chi(self, target_card, grouped_used_cards):
+    def action_chi(self, target_card, grouped_used_cards, *, announce=True):
         """执行吃牌与联动比牌"""
+        if self.baopai:
+            raise ValueError("爆牌后不能吃牌，只能胡牌或招牌")
+        if self.is_chi_passed(target_card):
+            raise ValueError("这张牌已打出或过吃，本局不能再吃，但仍可胡牌")
         chi_cards = grouped_used_cards[0]
         for c in chi_cards:
             self.raw_cards.remove(c)
         chi_group = chi_cards + [target_card]
         self.public_cards.append(["吃牌"] + chi_group)
 
-        group_str = [str(c) for c in chi_group]
-        print(f"    🥢 [吃牌操作] 玩家 {self.player_id} 吃掉了 [{', '.join(group_str)}]")
+        if announce:
+            group_str = [str(c) for c in chi_group]
+            print(f"    🥢 [吃牌操作] 玩家 {self.player_id} 吃掉了 [{', '.join(group_str)}]")
 
         if len(grouped_used_cards) > 1:
             bi_cards = grouped_used_cards[1]
@@ -516,8 +600,9 @@ class Player:
                 self.raw_cards.remove(c)
             self.public_cards.append(["比牌"] + bi_cards)
 
-            bi_str = [str(c) for c in bi_cards]
-            print(f"    ⚖️ [强制比牌] 玩家 {self.player_id} 触发连带法则, 强制亮出比牌 [{', '.join(bi_str)}]")
+            if announce:
+                bi_str = [str(c) for c in bi_cards]
+                print(f"    ⚖️ [强制比牌] 玩家 {self.player_id} 触发连带法则, 强制亮出比牌 [{', '.join(bi_str)}]")
 
         self.sort_hand()
 
@@ -546,9 +631,7 @@ class Player:
         card = self.pick_card_by_index(group_index, card_index)
         if card is None:
             return None
-        self.raw_cards.remove(card)
-        self.sort_hand()
-        return card
+        return self.discard_card(card)
 
     def reset_round(self):
         """每局开始前重置"""

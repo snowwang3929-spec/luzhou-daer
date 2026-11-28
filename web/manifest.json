@@ -1,0 +1,31 @@
+{
+  "name": "泸州大贰 · 老八开",
+  "short_name": "泸州大贰",
+  "description": "单机离线泸州大贰（老八开），内置数牌 AI 与实时 AI 教官复盘。",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#2f1419",
+  "theme_color": "#2f1419",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

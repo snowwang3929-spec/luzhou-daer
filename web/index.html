@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#2f1419" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>泸州大贰 · 老八开</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="update-toast" class="hidden">✨ 发现新版本，点此立即更新</div>
+
+  <div id="portrait-guard">
+    <div class="rotate-icon">📱</div>
+    <h2>泸州大贰 · 老八开</h2>
+    <p>请将手机横屏摆放，牌桌与竖列手牌操作体验更佳。</p>
+    <button id="btn-enter-landscape" class="pill-btn accent" style="padding: 10px 22px; font-size: 14px;">
+      全屏横屏游玩
+    </button>
+    <button id="btn-skip-portrait" class="pill-btn" style="font-size: 12px; opacity: 0.8;">
+      暂不旋转，直接进入
+    </button>
+  </div>
+
+  <div id="app">
+    <div id="table-wrap">
+      <canvas id="table-canvas"></canvas>
+
+      <!-- 吃牌选择浮条 -->
+      <div id="chi-overlay" class="table-overlay hidden">
+        <div id="chi-strip" class="chi-strip"></div>
+      </div>
+
+      <!-- 局末亮牌控制条 -->
+      <div id="showdown-overlay" class="table-overlay hidden">
+        <div class="showdown-bar">
+          <button id="btn-showdown-detail" class="pill-btn accent">结算明细 / 复盘</button>
+          <button id="btn-showdown-next" class="pill-btn jade">开始下一局</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 底部状态与工具栏 -->
+    <div id="bottom-bar">
+      <div class="bar-left">
+        <span id="badge-player" class="badge-player">你 · 玩家 1</span>
+        <span id="stat-score" class="stat-score">0 点</span>
+        <span id="stat-hand" class="stat-muted">死息 0 · 暗坎 0 · 红字 0</span>
+        <span id="stat-ready" class="stat-ready"></span>
+        <span id="stat-banned" class="stat-banned"></span>
+      </div>
+      <div class="bar-right">
+        <button id="btn-sort" class="pill-btn">理牌</button>
+        <button id="btn-unstack" class="pill-btn">展开</button>
+        <button id="btn-coach" class="pill-btn">AI 教官</button>
+        <button id="btn-log" class="pill-btn">日志</button>
+        <button id="btn-sound" class="pill-btn">音效:开</button>
+        <button id="btn-fullscreen" class="pill-btn">全屏</button>
+        <button id="btn-setup" class="pill-btn accent">开局设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI 教官侧边抽屉 -->
+  <aside id="drawer-coach" class="drawer hidden">
+    <div class="drawer-header">
+      <span class="drawer-title">AI 教官 · 实时分析与复盘</span>
+      <button id="btn-close-coach" class="pill-btn">收起</button>
+    </div>
+    <div class="drawer-body">
+      <div class="coach-modes">
+        <span style="font-size: 12px; color: var(--muted);">目标：</span>
+        <button class="mode-chip active" data-mode="平衡">平衡</button>
+        <button class="mode-chip" data-mode="快胡">快胡</button>
+        <button class="mode-chip" data-mode="多赢">多赢</button>
+        <label style="margin-left: auto; font-size: 12px; display: flex; align-items: center; gap: 4px; cursor: pointer;">
+          <input id="chk-coach-highlight" type="checkbox" checked />
+          标出推荐牌
+        </label>
+      </div>
+      <div class="coach-box">
+        <div id="coach-title" class="coach-summary-title">轮到你吃牌、出牌或爆牌时，我会给出建议</div>
+        <div id="coach-detail" class="coach-summary-detail">开启“标出推荐牌”后，建议打出的牌会用青色边框标出。</div>
+      </div>
+      <details open style="margin-bottom: 10px;">
+        <summary style="cursor: pointer; font-size: 12px; color: var(--teal); font-weight: 700; margin-bottom: 6px;">
+          当前局面详细分析
+        </summary>
+        <pre id="coach-full-details" class="coach-detail-pre">等待操作...</pre>
+      </details>
+      <div style="font-size: 12px; color: var(--gold); font-weight: 700; margin: 10px 0 4px;">
+        本局决策复盘（<span id="coach-review-count">0</span>）
+      </div>
+      <div id="coach-reviews"></div>
+    </div>
+  </aside>
+
+  <!-- 牌局日志侧边抽屉 -->
+  <aside id="drawer-log" class="drawer hidden">
+    <div class="drawer-header">
+      <span class="drawer-title" style="color: var(--gold);">牌局记录</span>
+      <button id="btn-close-log" class="pill-btn">收起</button>
+    </div>
+    <div class="drawer-body">
+      <pre id="log-content" class="log-list"></pre>
+    </div>
+  </aside>
+
+  <!-- 开局设置弹窗 -->
+  <div id="modal-setup" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span class="modal-title">泸州大贰 · 老八开</span>
+        <span style="font-size: 12px; color: var(--muted);">单机离线网页版</span>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <span class="setting-label">对战局数</span>
+          <div class="setting-options" data-group="totalRounds">
+            <button class="opt-btn" data-val="1">1 局</button>
+            <button class="opt-btn selected" data-val="3">3 局</button>
+            <button class="opt-btn" data-val="5">5 局</button>
+            <button class="opt-btn" data-val="8">8 局</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">你的座位</span>
+          <div class="setting-options" data-group="humanId">
+            <button class="opt-btn selected" data-val="1">玩家 1（首庄）</button>
+            <button class="opt-btn" data-val="2">玩家 2</button>
+            <button class="opt-btn" data-val="3">玩家 3</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">AI 难度</span>
+          <div class="setting-options" data-group="aiStrategy">
+            <button class="opt-btn selected" data-val="counting">进阶（数牌）</button>
+            <button class="opt-btn" data-val="legacy">休闲（基础）</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">出牌节奏</span>
+          <div class="setting-options" data-group="speed">
+            <button class="opt-btn" data-val="0.55">较快</button>
+            <button class="opt-btn selected" data-val="1">标准</button>
+            <button class="opt-btn" data-val="1.6">舒缓</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span class="setting-label">辅助功能</span>
+          <div class="setting-options">
+            <label style="font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
+              <input id="setup-coach" type="checkbox" checked /> 启用 AI 教官推荐
+            </label>
+            <label style="font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer; margin-left: 10px;">
+              <input id="setup-sound" type="checkbox" checked /> 牌桌音效
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-setup-cancel" class="pill-btn hidden">返回当前牌局</button>
+        <button id="btn-setup-start" class="pill-btn accent" style="padding: 8px 22px; font-size: 14px;">开始对战</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 局末结算 / 总成绩弹窗 -->
+  <div id="modal-summary" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span id="summary-title" class="modal-title">本局结算</span>
+        <button id="btn-summary-close" class="pill-btn">查看牌桌</button>
+      </div>
+      <div id="summary-body" class="modal-body"></div>
+      <div id="summary-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/ui/app.js"></script>
+</body>
+</html>

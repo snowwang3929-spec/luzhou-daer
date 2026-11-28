@@ -74,13 +74,36 @@ def get_red_bonus(red_count):
     return 0
 
 
-def get_final_tier(xi, red_count=0, baopai=False, tianhu=False):
+def get_group_xi(kind, cards):
+    """单个牌组的息数，供明牌计息和全组有胡子判定共用。"""
+    if not cards:
+        return 0
+    sample = cards[0]
+    if kind in ("吃牌", "比牌", "顺子", "二七十"):
+        if not all(c.is_upper == sample.is_upper for c in cards):
+            return 0
+        values = sorted(c.value for c in cards)
+        if values == [1, 2, 3]:
+            return SEQUENCE_SCORE["big_123"] if sample.is_upper else SEQUENCE_SCORE["small_123"]
+        if values == [2, 7, 10]:
+            return SEQUENCE_SCORE["big_2710"] if sample.is_upper else SEQUENCE_SCORE["small_2710"]
+        return 0
+    indices = {"碰牌": 0, "坎": 1, "招牌": 2, "隆牌": 3}
+    if kind in indices:
+        return SAME_CARDS_SCORE[(sample.is_upper, sample.value in (2, 7, 10))][indices[kind]]
+    return 0
+
+
+def get_final_tier(xi, red_count=0, baopai=False, tianhu=False,
+                   no_kan_zhao_long=False, all_have_xi=False):
     """
     计算最终档次:
       1. 基础档次: get_base_tier(总息数)
       2. 红字加成: 红字数达标 +1 档
       3. 爆牌加成: 爆牌胡 +1 档
       4. 天胡加成: 天胡 +1 档
+      5. 无坎/招/隆 +1 档
+      6. 每组都有胡子 +1 档（招/隆所需的将牌例外）
       最终档次封顶 MAX_TIER(5档)
     """
     tier = get_base_tier(xi)
@@ -88,5 +111,9 @@ def get_final_tier(xi, red_count=0, baopai=False, tianhu=False):
     if baopai:
         tier += 1
     if tianhu:
+        tier += 1
+    if no_kan_zhao_long:
+        tier += 1
+    if all_have_xi:
         tier += 1
     return min(tier, MAX_TIER)

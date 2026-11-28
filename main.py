@@ -56,6 +56,11 @@ def ask_rounds():
 
 def main():
     fix_console_encoding()
+    if any(arg in ("--gui", "-g") for arg in sys.argv[1:]):
+        from ui import run_gui
+        run_gui(show_setup=True)
+        return
+
     show_menu()
 
     while True:
@@ -77,8 +82,7 @@ def main():
                 print(f"无法启动图形界面: {e}")
                 print("请确认安装了 tkinter (conda 自带, 一般没问题)")
                 continue
-            human_id = 1
-            run_gui(human_id=human_id, total_rounds=3)
+            run_gui(show_setup=True)
             return
 
         # 终端模式
@@ -100,7 +104,6 @@ def main():
 
         else:
             print("无效选择, 请重试!")
-
 
 if __name__ == "__main__":
     main()

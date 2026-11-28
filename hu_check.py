@@ -10,6 +10,7 @@
 # ==========================================
 
 from collections import Counter
+from functools import lru_cache
 import rules
 
 
@@ -34,111 +35,106 @@ def _counts_of(cards):
     return cnt
 
 
-def best_live_xi_split(hand_cards, need_pair):
+def _winning_triplet_face(hand_cards, counts, winning_card):
+    """只有原手两张 + 胡牌张组成的三张才按碰计息。"""
+    if winning_card is None or not any(card is winning_card for card in hand_cards):
+        return None
+    face = (winning_card.value, winning_card.is_upper)
+    return face if counts[face] == 3 else None
+
+
+def _triplet_xi(value, is_upper, winning_face):
+    if (value, is_upper) == winning_face:
+        return rules.SAME_CARDS_SCORE[(is_upper, value in (2, 7, 10))][0]
+    return _kan_xi(value, is_upper)
+
+
+def _iter_options(state, cnt, still_need_pair, winning_face):
+    """枚举当前最小牌面参与的所有合法拆分方式，供胡牌和分组求解共用。"""
+    (v, u), n = state[0]
+    if still_need_pair and n >= 2:
+        yield "将", ((v, u),) * 2, 0, False
+    if n >= 3:
+        kind = "碰牌" if (v, u) == winning_face else "坎"
+        yield kind, ((v, u),) * 3, _triplet_xi(v, u, winning_face), still_need_pair
+    if v <= 8 and (v + 1, u) in cnt and (v + 2, u) in cnt:
+        yield "顺子", ((v, u), (v + 1, u), (v + 2, u)), _sequence_xi(v, u), still_need_pair
+    if v == 2 and (7, u) in cnt and (10, u) in cnt:
+        xi = rules.SEQUENCE_SCORE["big_2710"] if u else rules.SEQUENCE_SCORE["small_2710"]
+        yield "二七十", ((2, u), (7, u), (10, u)), xi, still_need_pair
+    opp_n = cnt.get((v, not u), 0)
+    if opp_n:
+        for use_cur, use_opp in ((2, 1), (1, 2)):
+            if n >= use_cur and opp_n >= use_opp:
+                yield "大小搭", ((v, u),) * use_cur + ((v, not u),) * use_opp, 0, still_need_pair
+
+
+def _consume_faces(cnt, faces):
+    remaining = cnt.copy()
+    for face in faces:
+        remaining[face] -= 1
+        if remaining[face] == 0:
+            del remaining[face]
+    return tuple(sorted(remaining.items()))
+
+
+def best_live_xi_split(hand_cards, need_pair, winning_card=None):
     """
     核心递归拆分: 把暗牌(手牌)拆成 面子(3张组) [+ 1对将]
     返回: (能否完整拆分, 最大活息)
-      - 活息 = 拆分方案中 123/2710/坎 的息数之和(取最大)
+      - 原有三张同牌按坎，原有对子 + winning_card 按碰计息
       - 普通顺子/大小搭/对子 计 0 息
     """
     counts = _counts_of(hand_cards)
-    total = len(hand_cards)
-
-    # 快速排除: 无将且总张数不是3的倍数 → 不可能拆完
-    if not need_pair and total % 3 != 0:
-        return False, 0
-    # 需要将: 总张数必须 = 3n + 2
-    if need_pair and total % 3 != 2:
+    winning_face = _winning_triplet_face(hand_cards, counts, winning_card)
+    if len(hand_cards) % 3 != (2 if need_pair else 0):
         return False, 0
 
-    memo = {}
+    @lru_cache(maxsize=None)
+    def dfs(state, still_need_pair):
+        if not state:
+            return not still_need_pair, 0
+        cnt = dict(state)
+        best_ok, best_xi = False, 0
+        for _, faces, group_xi, next_need_pair in _iter_options(state, cnt, still_need_pair, winning_face):
+            ok, xi = dfs(_consume_faces(cnt, faces), next_need_pair)
+            if ok and (not best_ok or xi + group_xi > best_xi):
+                best_ok, best_xi = True, xi + group_xi
+        return best_ok, best_xi
 
-    def dfs(cnt, still_need_pair):
-        key = (tuple(sorted(cnt.items())), still_need_pair)
-        if key in memo:
-            return memo[key]
+    return dfs(tuple(sorted(counts.items())), need_pair)
 
-        if not cnt:
-            # 拆完了: 如果还需要将但没了 → 失败
-            memo[key] = (not still_need_pair, 0)
-            return memo[key]
 
-        # 取第一张有牌的
-        items = sorted(cnt.items())
-        (v, u), n = items[0]
+def best_live_xi_split_with_plan(hand_cards, need_pair, require_all_xi=False, winning_card=None):
+    """返回最大活息及实际分组；全胡子模式仅豁免招/隆所需的一对将。"""
+    counts = _counts_of(hand_cards)
+    winning_face = _winning_triplet_face(hand_cards, counts, winning_card)
+    if len(hand_cards) % 3 != (2 if need_pair else 0):
+        return False, 0, []
 
-        best_ok = False
-        best_xi = 0
+    @lru_cache(maxsize=None)
+    def dfs(state, still_need_pair):
+        if not state:
+            return not still_need_pair, 0, ()
+        cnt = dict(state)
+        best = (False, 0, ())
+        for kind, faces, group_xi, next_need_pair in _iter_options(state, cnt, still_need_pair, winning_face):
+            if require_all_xi and group_xi == 0 and kind != "将":
+                continue
+            ok, xi, groups = dfs(_consume_faces(cnt, faces), next_need_pair)
+            if ok and (not best[0] or xi + group_xi > best[1]):
+                best = (True, xi + group_xi, ((kind, faces, group_xi),) + groups)
+        return best
 
-        # ---------- 尝试: 对子(将) ----------
-        if still_need_pair and n >= 2:
-            nc = cnt.copy()
-            nc[(v, u)] -= 2
-            if nc[(v, u)] == 0:
-                del nc[(v, u)]
-            ok, xi = dfs(nc, False)
-            if ok and (not best_ok or xi > best_xi):
-                best_ok, best_xi = True, xi
-
-        # ---------- 尝试: 刻子(坎) ----------
-        if n >= 3:
-            nc = cnt.copy()
-            nc[(v, u)] -= 3
-            if nc[(v, u)] == 0:
-                del nc[(v, u)]
-            ok, xi = dfs(nc, still_need_pair)
-            if ok:
-                xi += _kan_xi(v, u)
-                if not best_ok or xi > best_xi:
-                    best_ok, best_xi = True, xi
-
-        # ---------- 尝试: 顺子 v, v+1, v+2 (同大小写) ----------
-        if v <= 8 and (v + 1, u) in cnt and (v + 2, u) in cnt:
-            nc = cnt.copy()
-            for vv in (v, v + 1, v + 2):
-                nc[(vv, u)] -= 1
-                if nc[(vv, u)] == 0:
-                    del nc[(vv, u)]
-            ok, xi = dfs(nc, still_need_pair)
-            if ok:
-                xi += _sequence_xi(v, u)
-                if not best_ok or xi > best_xi:
-                    best_ok, best_xi = True, xi
-
-        # ---------- 尝试: 二七十 (2,7,10 同大小写) ----------
-        if v in (2, 7, 10) and all((vv, u) in cnt for vv in (2, 7, 10)):
-            nc = cnt.copy()
-            for vv in (2, 7, 10):
-                nc[(vv, u)] -= 1
-                if nc[(vv, u)] == 0:
-                    del nc[(vv, u)]
-            xi_add = rules.SEQUENCE_SCORE["big_2710"] if u else rules.SEQUENCE_SCORE["small_2710"]
-            ok, xi = dfs(nc, still_need_pair)
-            if ok:
-                xi += xi_add
-                if not best_ok or xi > best_xi:
-                    best_ok, best_xi = True, xi
-
-        # ---------- 尝试: 大小搭 (同数字, 大小写混搭 3 张) ----------
-        opp_u = not u
-        if (v, opp_u) in cnt:
-            for use_cur, use_opp in ((2, 1), (1, 2)):
-                if n >= use_cur and cnt[(v, opp_u)] >= use_opp:
-                    nc = cnt.copy()
-                    nc[(v, u)] -= use_cur
-                    if nc[(v, u)] == 0:
-                        del nc[(v, u)]
-                    nc[(v, opp_u)] -= use_opp
-                    if nc[(v, opp_u)] == 0:
-                        del nc[(v, opp_u)]
-                    ok, xi = dfs(nc, still_need_pair)
-                    if ok and (not best_ok or xi > best_xi):
-                        best_ok, best_xi = True, xi
-
-        memo[key] = (best_ok, best_xi)
-        return memo[key]
-
-    return dfs(counts, need_pair)
+    ok, xi, face_groups = dfs(tuple(sorted(counts.items())), need_pair)
+    if not ok:
+        return False, 0, []
+    available = {}
+    for card in hand_cards:
+        available.setdefault((card.value, card.is_upper), []).append(card)
+    groups = [{"kind": kind, "cards": [available[face].pop() for face in faces], "xi": group_xi}
+              for kind, faces, group_xi in face_groups]
+    return True, xi, groups
 
 
 def need_pair_of(public_groups):
@@ -154,14 +150,40 @@ def need_pair_of(public_groups):
 
 def is_ready(hand_cards, public_groups):
     """
-    听牌检测: 当前手牌差一张就能胡?
-    枚举所有可能的牌(1-10 大小写)加入手牌, 若能胡则返回 True
+    听牌检测: 当前手牌差一张就能达到起胡底线(MIN_HU_XI)并完整拆牌?
+    同时支持普通听牌(含对子+待牌按碰计息)和手中成坎+第4张招牌胡，
+    并排除自己手牌与明牌中已经占满 4 张的死牌。
     """
+    dead_xi = sum(rules.get_group_xi(group[0], group[1:]) for group in public_groups)
     need_pair = need_pair_of(public_groups)
+    hand_counts = _counts_of(hand_cards)
+    known_counts = hand_counts.copy()
+    for group in public_groups:
+        for card in group[1:]:
+            known_counts[(card.value, card.is_upper)] += 1
+
     for v in range(1, 11):
         for u in (False, True):
-            ok, _ = best_live_xi_split(hand_cards + [CardStub(v, u)], need_pair)
-            if ok:
+            if known_counts[(v, u)] >= 4:
+                continue
+            stub = CardStub(v, u)
+            # 1) 手中有坎(3张)，第4张凑成招牌胡
+            if hand_counts[(v, u)] == 3:
+                removed = 0
+                remaining = []
+                for c in hand_cards:
+                    if removed < 3 and c.value == v and c.is_upper == u:
+                        removed += 1
+                    else:
+                        remaining.append(c)
+                ok, live_xi = best_live_xi_split(remaining, True)
+                if ok:
+                    zhao_xi = rules.SAME_CARDS_SCORE[(u, v in (2, 7, 10))][2]
+                    if dead_xi + zhao_xi + live_xi >= rules.MIN_HU_XI:
+                        return True
+            # 2) 待牌直接加入手牌拆分（原有对子 + 待牌按碰计息）
+            ok, live_xi = best_live_xi_split(hand_cards + [stub], need_pair, winning_card=stub)
+            if ok and dead_xi + live_xi >= rules.MIN_HU_XI:
                 return True
     return False
 
