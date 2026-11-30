@@ -1,5 +1,5 @@
 // ==========================================
-// 泸州大贰 - 数牌 AI 决策模块
+// 泸州大贰 - 数牌与多性格 AI 决策模块
 // ==========================================
 
 import { Card, compareTuples, faceIndexOf } from './card.js';
@@ -7,6 +7,7 @@ import {
   SEQUENCE_SCORE,
   TIER_TO_POINTS,
   getGroupXi,
+  getRedBonus,
   getSameCardScore,
   isRedValue,
 } from './rules.js';
@@ -32,6 +33,92 @@ export class PublicState {
   unseen(value, isUpper) {
     return Math.max(0, 4 - this.visibleCounts[faceIndexOf(value, isUpper)]);
   }
+}
+
+export const AI_PERSONALITIES = Object.freeze({
+  balanced: Object.freeze({
+    key: 'balanced',
+    name: '均衡国手',
+    badge: '均衡',
+    description: '兼顾听牌活张与胡牌点数，进退均衡',
+    waitMode: 'balanced',
+    xiWeight: 0.7,
+    heldKanBonus: 30.0,
+    partialWeight: 1.6,
+    pairBonus: 0.0,
+    redBonusWeight: 0.0,
+    chiBias: 0.0,
+    zeroXiChiPenalty: 0.0,
+    allXiBreakPenalty: 0.0,
+    addedXiChiBonus: 0.0,
+    baopaiMinCopies: 1,
+  }),
+  fast: Object.freeze({
+    key: 'fast',
+    name: '闪电快胡',
+    badge: '快胡',
+    description: '专抢多面活张听牌，积极吃牌提速截胡',
+    waitMode: 'fast',
+    xiWeight: 0.45,
+    heldKanBonus: 27.0,
+    partialWeight: 1.9,
+    pairBonus: 0.0,
+    redBonusWeight: 0.0,
+    chiBias: 3.5,
+    zeroXiChiPenalty: 0.0,
+    allXiBreakPenalty: 0.0,
+    addedXiChiBonus: 0.0,
+    baopaiMinCopies: 2,
+  }),
+  big: Object.freeze({
+    key: 'big',
+    name: '大牌赌红',
+    badge: '大牌',
+    description: '死守二七十、暗坎与红字卡点，冲高档大番',
+    waitMode: 'big',
+    xiWeight: 1.55,
+    heldKanBonus: 36.0,
+    partialWeight: 1.35,
+    pairBonus: 0.0,
+    redBonusWeight: 3.2,
+    chiBias: -2.0,
+    zeroXiChiPenalty: 7.5,
+    allXiBreakPenalty: 8.0,
+    addedXiChiBonus: 0.65,
+    baopaiMinCopies: 1,
+  }),
+  stealth: Object.freeze({
+    key: 'stealth',
+    name: '沉稳闷牌',
+    badge: '闷牌',
+    description: '少吃牌少露底，重暗坎与对子，伺机憋大听',
+    waitMode: 'balanced',
+    xiWeight: 1.0,
+    heldKanBonus: 36.0,
+    partialWeight: 1.45,
+    pairBonus: 2.5,
+    redBonusWeight: 0.0,
+    chiBias: -6.5,
+    zeroXiChiPenalty: 7.5,
+    allXiBreakPenalty: 4.0,
+    addedXiChiBonus: 0.2,
+    baopaiMinCopies: 3,
+  }),
+});
+
+export const DEFAULT_PERSONALITY = AI_PERSONALITIES.balanced;
+
+export function resolvePersonality(personality) {
+  if (personality === null || personality === undefined) {
+    return DEFAULT_PERSONALITY;
+  }
+  if (typeof personality === 'object' && personality.key && AI_PERSONALITIES[personality.key]) {
+    return personality;
+  }
+  if (typeof personality === 'string' && Object.prototype.hasOwnProperty.call(AI_PERSONALITIES, personality)) {
+    return AI_PERSONALITIES[personality];
+  }
+  throw new Error(`未知 AI 性格: ${personality}`);
 }
 
 let _cachedPatterns = null;
@@ -78,8 +165,8 @@ export function getMeldPatterns() {
   return _cachedPatterns;
 }
 
-export function meldShapeScore(xi) {
-  return 24.0 + xi * 0.7;
+export function meldShapeScore(xi, xiWeight = 0.7) {
+  return 24.0 + xi * xiWeight;
 }
 
 function countRequirements(faces) {
@@ -88,14 +175,15 @@ function countRequirements(faces) {
   return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
 }
 
-export function createShapeEvaluator(state, passedChi) {
+export function createShapeEvaluator(state, passedChi, personality = null) {
+  const p = resolvePersonality(personality);
   const unseen = new Uint8Array(20);
   for (let i = 0; i < 20; i++) {
     unseen[i] = Math.max(0, 4 - state.visibleCounts[i]);
   }
 
   const full = Array.from({ length: 20 }, () => []);
-  const partial = new Map(); // key "a,b" -> Map(missing -> value)
+  const partial = new Map();
 
   for (const [kind, faces, xi] of getMeldPatterns()) {
     const required = countRequirements(faces);
@@ -117,7 +205,7 @@ export function createShapeEvaluator(state, passedChi) {
           ? getSameCardScore(missingUpper, isRedValue(missingVal), 0)
           : xi;
       const canChi = !passedChi.has(missing);
-      let value = unseen[missing] * (1.0 + completionXi * 0.08);
+      let value = unseen[missing] * (1.0 + completionXi * 0.08 * (p.xiWeight / 0.7));
       if (kind !== '坎' && !canChi) {
         value *= 0.2;
       }
@@ -132,7 +220,9 @@ export function createShapeEvaluator(state, passedChi) {
     for (const v of completions.values()) potential += v;
     if (potential > 0) {
       const required = countRequirements(used);
-      const score = 6.0 + Math.min(potential, 8.0) * 1.6;
+      const isSamePair = used.length === 2 && used[0] === used[1];
+      const bonus = isSamePair ? p.pairBonus : 0.0;
+      const score = 6.0 + bonus + Math.min(potential, 8.0) * p.partialWeight;
       const uniqueUsed = new Set(used);
       for (const first of uniqueUsed) {
         pairs[first].push([required, score]);
@@ -169,7 +259,7 @@ export function createShapeEvaluator(state, passedChi) {
 
     if (needPair && counts[first] >= 2) {
       counts[first] -= 2;
-      const cand = 16.0 + pack(counts, false);
+      const cand = 16.0 + p.pairBonus + pack(counts, false);
       if (cand > best) best = cand;
       counts[first] += 2;
     }
@@ -184,7 +274,7 @@ export function createShapeEvaluator(state, passedChi) {
       }
       if (ok) {
         for (const [idx, num] of required) counts[idx] -= num;
-        const cand = meldShapeScore(xi) + pack(counts, needPair);
+        const cand = meldShapeScore(xi, p.xiWeight) + pack(counts, needPair);
         for (const [idx, num] of required) counts[idx] += num;
         if (cand > best) best = cand;
       }
@@ -221,12 +311,26 @@ export function createShapeEvaluator(state, passedChi) {
         const value = (index >> 1) + 1;
         const upper = (index & 1) === 1;
         const xi = getSameCardScore(upper, isRedValue(value), 1);
-        heldScore += 30.0 + xi * 0.7 + unseen[index] * 0.4;
+        heldScore += p.heldKanBonus + xi * p.xiWeight + unseen[index] * 0.4;
         counts[index] -= 3;
       }
     }
     return heldScore + pack(counts, Boolean(needPair));
   };
+}
+
+function positionRankKey(outcome, personality) {
+  const copies = outcome.winningCopies;
+  const huValue = outcome.huValue;
+  const shape = outcome.shapeScore;
+  if (personality.waitMode === 'fast') {
+    return [copies > 0, copies, huValue, shape];
+  }
+  if (personality.waitMode === 'big') {
+    const avg = copies ? huValue / copies : 0.0;
+    return [copies > 0, avg, huValue, copies, shape];
+  }
+  return [copies > 0, huValue, copies, shape];
 }
 
 export const AI = {
@@ -240,11 +344,22 @@ export const AI = {
     return player.checkHu(targetCard)[0];
   },
 
-  wantBaopai(player, publicState = null) {
-    if (publicState !== null) {
-      return player.getWaitingDetails(publicState).length > 0;
+  wantBaopai(player, publicState = null, personality = null) {
+    const p = resolvePersonality(personality);
+    if (publicState === null) {
+      return player.isReady();
     }
-    return player.isReady();
+    const normalWaits = player.getWaitingDetails(publicState);
+    const totalCopies = normalWaits.reduce((s, w) => s + w[2], 0);
+    if (totalCopies < p.baopaiMinCopies) {
+      return false;
+    }
+    const sim = player.copyForAnalysis();
+    sim.baopai = true;
+    const baoWaits = sim.getWaitingDetails(publicState);
+    const normalVal = normalWaits.reduce((s, w) => s + w[2] * w[5], 0);
+    const baoVal = baoWaits.reduce((s, w) => s + w[2] * w[5], 0);
+    return baoVal > normalVal;
   },
 
   wantPeng(player) {
@@ -291,10 +406,11 @@ export const AI = {
     return best;
   },
 
-  evaluateChiOptions(player, targetCard, chiPlans, publicState) {
+  evaluateChiOptions(player, targetCard, chiPlans, publicState, personality = null) {
+    const p = resolvePersonality(personality);
     const passed = player.copyForAnalysis();
     passed.addPassedChi(targetCard);
-    const passPosition = AI.evaluatePosition(passed, publicState);
+    const passPosition = AI.evaluatePosition(passed, publicState, p);
     const options = [
       {
         plan: null,
@@ -303,16 +419,28 @@ export const AI = {
         huNow: null,
       },
     ];
+    const allPubXi =
+      player.publicCards.length > 0 &&
+      player.publicCards.every((g) => getGroupXi(g[0], g.slice(1)) > 0);
+
     for (const plan of chiPlans) {
       const simulated = player.copyForAnalysis();
       simulated.actionChi(targetCard, plan);
       const newGroups = simulated.publicCards.slice(player.publicCards.length);
       const groupXi = newGroups.map((g) => getGroupXi(g[0], g.slice(1)));
-      const positions = AI.evaluateDiscards(simulated, publicState);
+      const positions = AI.evaluateDiscards(simulated, publicState, p);
       let fixedShape = 0;
-      for (const xi of groupXi) fixedShape += meldShapeScore(xi);
+      for (const xi of groupXi) fixedShape += meldShapeScore(xi, p.xiWeight);
+      let chiAdj = p.chiBias + groupXi.reduce((a, b) => a + b, 0) * p.addedXiChiBonus;
+      const zeroXiGroups = groupXi.filter((xi) => xi === 0).length;
+      if (zeroXiGroups > 0) {
+        chiAdj -= p.zeroXiChiPenalty * zeroXiGroups;
+        if (allPubXi) {
+          chiAdj -= p.allXiBreakPenalty;
+        }
+      }
       for (const choice of positions) {
-        choice.shapeScore += fixedShape;
+        choice.shapeScore += fixedShape + chiAdj;
       }
       let huNow = null;
       if (simulated.rawCards.length === 0 && simulated.checkHu()[0]) {
@@ -328,11 +456,11 @@ export const AI = {
     return options;
   },
 
-  chooseChiWithState(player, targetCard, chiPlans, publicState) {
+  chooseChiWithState(player, targetCard, chiPlans, publicState, personality = null) {
     if (player.baopai || !chiPlans || chiPlans.length === 0) return null;
-    const options = AI.evaluateChiOptions(player, targetCard, chiPlans, publicState);
+    const p = resolvePersonality(personality);
+    const options = AI.evaluateChiOptions(player, targetCard, chiPlans, publicState, p);
 
-    const posKey = (c) => [c.winningCopies > 0, c.huValue, c.winningCopies, c.shapeScore];
     const optionRating = (option) => {
       if (option.huNow !== null) {
         return [2, option.huNow.tier, option.huNow.xi];
@@ -341,22 +469,15 @@ export const AI = {
         return [0];
       }
       let bestPos = option.positions[0];
-      let bestPosKey = posKey(bestPos);
+      let bestPosKey = positionRankKey(bestPos, p);
       for (let i = 1; i < option.positions.length; i++) {
-        const k = posKey(option.positions[i]);
+        const k = positionRankKey(option.positions[i], p);
         if (compareTuples(k, bestPosKey) > 0) {
           bestPos = option.positions[i];
           bestPosKey = k;
         }
       }
-      return [
-        1,
-        bestPos.winningCopies > 0,
-        bestPos.huValue,
-        bestPos.winningCopies,
-        bestPos.shapeScore,
-        option.plan === null,
-      ];
+      return [1, ...bestPosKey, option.plan === null];
     };
 
     let best = options[0];
@@ -371,7 +492,8 @@ export const AI = {
     return best.plan;
   },
 
-  evaluatePosition(player, publicState) {
+  evaluatePosition(player, publicState, personality = null) {
+    const p = resolvePersonality(personality);
     const waits = [];
     const waitDetails = [];
     let copies = 0;
@@ -390,18 +512,28 @@ export const AI = {
         huValue += remaining * points;
       }
     }
-    const shape = createShapeEvaluator(publicState, player.passedChi);
+    const shape = createShapeEvaluator(publicState, player.passedChi, p);
+    let shapeScore = shape(player.rawCards, player.hasFourGroup());
+    if (p.redBonusWeight > 0.0) {
+      const redTotal = player.countRedAll();
+      if (getRedBonus(redTotal) > 0) {
+        shapeScore += p.redBonusWeight;
+      } else if (redTotal === 2) {
+        shapeScore -= p.redBonusWeight * 0.6;
+      }
+    }
     return {
       waitingCards: waits,
       waitingDetails: waitDetails,
       winningCopies: copies,
       huValue,
-      shapeScore: shape(player.rawCards, player.hasFourGroup()),
+      shapeScore,
     };
   },
 
-  evaluateDiscards(player, publicState = null) {
+  evaluateDiscards(player, publicState = null, personality = null) {
     if (player.baopai || player.rawCards.length === 0) return [];
+    const p = resolvePersonality(personality);
     let state = publicState;
     if (state === null) {
       const visible = [...player.rawCards];
@@ -418,23 +550,16 @@ export const AI = {
       visited.add(fIdx);
       const simulated = player.copyForAnalysis();
       simulated.discardCard(card);
-      const outcome = AI.evaluatePosition(simulated, state);
-      const copies = outcome.winningCopies;
+      const outcome = AI.evaluatePosition(simulated, state, p);
       outcome.card = card;
-      outcome.rank = [
-        copies > 0,
-        outcome.huValue,
-        copies,
-        outcome.shapeScore,
-        -player._cardValue(card),
-      ];
+      outcome.rank = [...positionRankKey(outcome, p), -player._cardValue(card)];
       candidates.push(outcome);
     }
     return candidates;
   },
 
-  selectDiscard(player, publicState = null) {
-    const candidates = AI.evaluateDiscards(player, publicState);
+  selectDiscard(player, publicState = null, personality = null) {
+    const candidates = AI.evaluateDiscards(player, publicState, personality);
     if (candidates.length === 0) return null;
     let best = candidates[0];
     for (let i = 1; i < candidates.length; i++) {
@@ -445,8 +570,8 @@ export const AI = {
     return best.card;
   },
 
-  chooseDiscard(player, publicState = null) {
-    const card = AI.selectDiscard(player, publicState);
+  chooseDiscard(player, publicState = null, personality = null) {
+    const card = AI.selectDiscard(player, publicState, personality);
     return card !== null ? player.discardCard(card) : null;
   },
 };

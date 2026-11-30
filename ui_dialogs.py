@@ -261,12 +261,15 @@ def center_dialog(dialog, parent, width, height):
 
 
 def show_setup_dialog(root, defaults=None):
-    """开局设置弹窗：选择局数、座位、AI 难度、教官与音效开关。"""
+    """开局设置弹窗：选择局数、座位、AI 难度、对手性格、提示与音效开关。"""
+    from ai import AI_PERSONALITIES
+
     cfg = {
         "total_rounds": 3,
         "human_id": 1,
         "ai_strategy": "counting",
-        "coach_enabled": True,
+        "ai_personality": "random",
+        "coach_enabled": False,
         "sound_enabled": True,
     }
     if defaults:
@@ -279,19 +282,20 @@ def show_setup_dialog(root, defaults=None):
     if parent_visible:
         dialog.transient(root)
     dialog.resizable(False, False)
-    center_dialog(dialog, root, 480, 440)
+    center_dialog(dialog, root, 530, 520)
 
-    panel = tk.Frame(dialog, bg=COLORS["felt_dark"], padx=26, pady=22)
+    panel = tk.Frame(dialog, bg=COLORS["felt_dark"], padx=26, pady=20)
     panel.pack(fill="both", expand=True)
 
     tk.Label(panel, text="泸州大贰 · 老八开", bg=COLORS["felt_dark"], fg=COLORS["gold"],
              font=(CARD_FONT, 24, "bold")).pack(anchor="w")
-    tk.Label(panel, text="自定义牌局设置后开始对战", bg=COLORS["felt_dark"], fg=COLORS["muted"],
-             font=("微软雅黑", 10)).pack(anchor="w", pady=(2, 14))
+    tk.Label(panel, text="自定义牌局设置与对手牌风后开始对战", bg=COLORS["felt_dark"], fg=COLORS["muted"],
+             font=("微软雅黑", 10)).pack(anchor="w", pady=(2, 12))
 
     rounds_var = tk.IntVar(value=cfg["total_rounds"])
     seat_var = tk.IntVar(value=cfg["human_id"])
     ai_var = tk.StringVar(value=cfg["ai_strategy"])
+    persona_var = tk.StringVar(value=cfg.get("ai_personality", "random"))
     coach_var = tk.BooleanVar(value=cfg["coach_enabled"])
     sound_var = tk.BooleanVar(value=cfg["sound_enabled"])
 
@@ -323,15 +327,41 @@ def show_setup_dialog(root, defaults=None):
                        activebackground=COLORS["panel"], activeforeground=COLORS["gold"],
                        font=("微软雅黑", 10)).pack(side="left", padx=8)
 
+    persona_box = tk.Frame(panel, bg=COLORS["panel"], padx=12, pady=8)
+    persona_box.pack(fill="x", pady=5)
+    p_top = tk.Frame(persona_box, bg=COLORS["panel"])
+    p_top.pack(fill="x")
+    tk.Label(p_top, text="对手性格", width=9, anchor="w", bg=COLORS["panel"], fg=COLORS["gold"],
+             font=("微软雅黑", 10, "bold")).pack(side="left")
+
+    persona_descs = {
+        "random": "两位 AI 随机分配不同牌风（如快胡 + 大牌），最贴近真实牌桌",
+        **{k: f"{v.name}：{v.description}" for k, v in AI_PERSONALITIES.items()},
+    }
+    persona_desc_var = tk.StringVar(value=persona_descs.get(persona_var.get(), persona_descs["random"]))
+
+    def _on_persona_pick():
+        persona_desc_var.set(persona_descs.get(persona_var.get(), ""))
+
+    for key, label in (("random", "随机混搭"), ("balanced", "均衡"),
+                       ("fast", "快胡"), ("big", "大牌"), ("stealth", "闷牌")):
+        tk.Radiobutton(p_top, text=label, value=key, variable=persona_var,
+                       command=_on_persona_pick,
+                       bg=COLORS["panel"], fg=COLORS["text"], selectcolor=COLORS["panel_deep"],
+                       activebackground=COLORS["panel"], activeforeground=COLORS["gold"],
+                       font=("微软雅黑", 9)).pack(side="left", padx=3)
+    tk.Label(persona_box, textvariable=persona_desc_var, bg=COLORS["panel"], fg=COLORS["teal"],
+             font=("微软雅黑", 8), anchor="w").pack(fill="x", padx=(78, 0), pady=(4, 0))
+
     r_opts = add_row("辅助功能")
-    tk.Checkbutton(r_opts, text="启用 AI 教官", variable=coach_var,
+    tk.Checkbutton(r_opts, text="实战提示边框（局后默认可复盘）", variable=coach_var,
                    bg=COLORS["panel"], fg=COLORS["text"], selectcolor=COLORS["panel_deep"],
                    activebackground=COLORS["panel"], activeforeground=COLORS["gold"],
-                   font=("微软雅黑", 10)).pack(side="left", padx=6)
+                   font=("微软雅黑", 9)).pack(side="left", padx=4)
     tk.Checkbutton(r_opts, text="轻提示音效", variable=sound_var,
                    bg=COLORS["panel"], fg=COLORS["text"], selectcolor=COLORS["panel_deep"],
                    activebackground=COLORS["panel"], activeforeground=COLORS["gold"],
-                   font=("微软雅黑", 10)).pack(side="left", padx=6)
+                   font=("微软雅黑", 9)).pack(side="left", padx=4)
 
     result = {"value": None}
     done_var = tk.BooleanVar(master=dialog, value=False)
@@ -341,6 +371,7 @@ def show_setup_dialog(root, defaults=None):
             "total_rounds": rounds_var.get(),
             "human_id": seat_var.get(),
             "ai_strategy": ai_var.get(),
+            "ai_personality": persona_var.get(),
             "coach_enabled": coach_var.get(),
             "sound_enabled": sound_var.get(),
         }
@@ -350,13 +381,27 @@ def show_setup_dialog(root, defaults=None):
         result["value"] = None
         done_var.set(True)
 
+    def open_training():
+        from ui_training import open_training_studio
+        studio = open_training_studio(dialog, sound_enabled=sound_var.get())
+        studio.win.grab_set()
+        dialog.wait_window(studio.win)
+        if dialog.winfo_exists():
+            if parent_visible:
+                dialog.grab_set()
+            dialog.lift()
+            dialog.focus_force()
+
     btns = tk.Frame(panel, bg=COLORS["felt_dark"])
     btns.pack(fill="x", pady=(18, 0))
     tk.Button(btns, text="取消", command=cancel, bg=COLORS["panel"], fg=COLORS["muted"],
-              relief="flat", padx=18, pady=7, font=("微软雅黑", 10), cursor="hand2").pack(side="left")
+              relief="flat", padx=14, pady=7, font=("微软雅黑", 10), cursor="hand2").pack(side="left")
+    tk.Button(btns, text="残局挑战 / 错题本", command=open_training, bg=COLORS["jade"],
+              fg="white", activebackground="#35cc9f", relief="flat", padx=14, pady=7,
+              font=("微软雅黑", 10, "bold"), cursor="hand2").pack(side="left", padx=10)
     start_btn = tk.Button(btns, text="开始牌局", command=confirm, bg=COLORS["accent"],
                           fg=COLORS["ink"], activebackground=COLORS["gold"], relief="flat",
-                          padx=26, pady=7, font=("微软雅黑", 11, "bold"), cursor="hand2")
+                          padx=22, pady=7, font=("微软雅黑", 11, "bold"), cursor="hand2")
     start_btn.pack(side="right")
 
     dialog.protocol("WM_DELETE_WINDOW", cancel)
@@ -471,7 +516,12 @@ def show_round_summary_dialog(ui, report):
                  font=("微软雅黑", 10)).grid(row=0, column=col, sticky="ew", pady=(2, 8))
     for row, score in enumerate(report["scores"], start=1):
         delta = score["round_score"]
-        values = (f"玩家 {score['player_id']}" + ("（你）" if score["is_human"] else "（AI）"),
+        if score["is_human"]:
+            tag = "（你）"
+        else:
+            badge = score.get("personality_badge")
+            tag = f"（AI·{badge}）" if badge else "（AI）"
+        values = (f"玩家 {score['player_id']}{tag}",
                   f"{delta:+d}" if delta else "0", str(score["total_score"]), str(score["win_count"]))
         for col, value in enumerate(values):
             color = COLORS["gold"] if col == 1 and delta > 0 else (
@@ -486,9 +536,14 @@ def show_round_summary_dialog(ui, report):
 
     footer = tk.Frame(panel, bg=COLORS["felt_dark"])
     footer.pack(fill="x")
-    tk.Button(footer, text=f"AI 教官 · 本局复盘（{len(ui._coach_reviews)} 个决定）",
+    err_cnt = sum(1 for r in ui._coach_reviews if not r.get("correct", True))
+    review_btn_text = (
+        f"本局可视化复盘（{len(ui._coach_reviews)} 步 · ❗{err_cnt} 分歧）"
+        if err_cnt else f"本局可视化复盘（{len(ui._coach_reviews)} 步）"
+    )
+    tk.Button(footer, text=review_btn_text,
               command=ui._show_coach_details, bg=COLORS["panel"], fg=COLORS["teal"],
-              relief="flat", padx=12, pady=7, font=("微软雅黑", 10), cursor="hand2").pack(side="left")
+              relief="flat", padx=12, pady=7, font=("微软雅黑", 10, "bold"), cursor="hand2").pack(side="left")
 
     done_var = tk.BooleanVar(master=dialog, value=False)
     action_out = {"value": "back"}
@@ -548,7 +603,11 @@ def show_match_finished_dialog(ui, game):
         tk.Label(table, text=title, bg=COLORS["panel"], fg=COLORS["muted"],
                  font=("微软雅黑", 10)).grid(row=0, column=col, sticky="ew", pady=(0, 6))
     for rank_no, player in enumerate(ranked, start=1):
-        name = f"玩家 {player.player_id}" + ("（你）" if player.is_human else "（AI）")
+        if player.is_human:
+            name = f"玩家 {player.player_id}（你）"
+        else:
+            badge = game.get_ai_personality(player.player_id).badge if hasattr(game, "get_ai_personality") else ""
+            name = f"玩家 {player.player_id}（AI·{badge}）" if badge else f"玩家 {player.player_id}（AI）"
         score_str = f"{player.total_score:+d}" if player.total_score else "0"
         row_color = COLORS["gold"] if rank_no == 1 else COLORS["text"]
         for col, text in enumerate((f"第 {rank_no} 名", name, score_str, f"{player.win_count} 次")):

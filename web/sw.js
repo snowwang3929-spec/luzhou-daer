@@ -1,5 +1,5 @@
 // 每次发布新版本时递增 CACHE_VERSION，手机联网打开后会自动提示更新
-const CACHE_VERSION = 'luzhou-daer-v1.0.1';
+const CACHE_VERSION = 'luzhou-daer-v1.1.0';
 
 const CORE_ASSETS = [
   './',
@@ -15,9 +15,14 @@ const CORE_ASSETS = [
   './src/core/player.js',
   './src/core/ai.js',
   './src/core/coach.js',
+  './src/core/counter.js',
+  './src/core/training.js',
   './src/core/game_core.js',
   './src/ui/sound.js',
   './src/ui/table_renderer.js',
+  './src/ui/counter_panel.js',
+  './src/ui/review_studio.js',
+  './src/ui/training_studio.js',
   './src/ui/app.js',
   './sounds/baopai.wav',
   './sounds/chi.wav',
@@ -57,20 +62,36 @@ self.addEventListener('message', (event) => {
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  const isStaticMedia = /\.(wav|mp3|png|svg|ico)$/i.test(url.pathname);
 
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((resp) => {
+  if (isStaticMedia) {
+    // 音效与图标体积稳定：优先读缓存，缺失再拉网络
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((resp) => {
           if (resp && resp.status === 200 && resp.type === 'basic') {
             const copy = resp.clone();
             caches.open(CACHE_VERSION).then((cache) => cache.put(req, copy));
           }
           return resp;
-        })
-        .catch(() => cached);
+        });
+      })
+    );
+    return;
+  }
 
-      return cached || networkFetch;
-    })
+  // HTML / JS / CSS：联网优先（保证改完推送后打开即最新、避免新旧页面混用），断网秒切离线缓存
+  event.respondWith(
+    fetch(req)
+      .then((resp) => {
+        if (resp && resp.status === 200 && resp.type === 'basic') {
+          const copy = resp.clone();
+          caches.open(CACHE_VERSION).then((cache) => cache.put(req, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(req))
   );
 });

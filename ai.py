@@ -60,12 +60,100 @@ def _meld_patterns():
     return tuple(patterns)
 
 
-def meld_shape_score(xi):
-    return 24.0 + xi * 0.7
+@dataclass(frozen=True)
+class AIPersonality:
+    """离线多性格 AI 权重配置：通过调整听牌目标、息数/红字偏好、吃牌倾向与爆牌门槛形成鲜明牌风。"""
+    key: str
+    name: str
+    badge: str
+    description: str
+    wait_mode: str = "balanced"         # "balanced" | "fast" | "big"
+    xi_weight: float = 0.7              # 面子/暗坎息数权重
+    held_kan_bonus: float = 30.0        # 手持暗坎基础保留分
+    partial_weight: float = 1.6         # 活搭子进张权重
+    pair_bonus: float = 0.0             # 额外留对/隐蔽偏好
+    red_bonus_weight: float = 0.0       # 红字卡点 {1,3,4,5,>=10} 偏好
+    chi_bias: float = 0.0               # 吃牌倾向（正数爱吃，负数爱闷牌）
+    zero_xi_chi_penalty: float = 0.0    # 0息普通顺子明吃惩罚
+    all_xi_break_penalty: float = 0.0   # 破坏「全组有胡子」时的额外惩罚
+    added_xi_chi_bonus: float = 0.0     # 有息明吃（123/2710）额外奖励系数
+    baopai_min_copies: int = 1          # 触发开局爆牌所需的最低未见待牌数
 
 
-def _shape_evaluator(state, passed_chi):
-    """不重叠地组合面子与搭子，用未见张数给可补齐的搭子评分。"""
+AI_PERSONALITIES = {
+    "balanced": AIPersonality(
+        key="balanced",
+        name="均衡国手",
+        badge="均衡",
+        description="兼顾听牌活张与胡牌点数，进退均衡",
+        wait_mode="balanced",
+    ),
+    "fast": AIPersonality(
+        key="fast",
+        name="闪电快胡",
+        badge="快胡",
+        description="专抢多面活张听牌，积极吃牌提速截胡",
+        wait_mode="fast",
+        xi_weight=0.45,
+        held_kan_bonus=27.0,
+        partial_weight=1.9,
+        chi_bias=3.5,
+        baopai_min_copies=2,
+    ),
+    "big": AIPersonality(
+        key="big",
+        name="大牌赌红",
+        badge="大牌",
+        description="死守二七十、暗坎与红字卡点，冲高档大番",
+        wait_mode="big",
+        xi_weight=1.55,
+        held_kan_bonus=36.0,
+        partial_weight=1.35,
+        red_bonus_weight=3.2,
+        chi_bias=-2.0,
+        zero_xi_chi_penalty=7.5,
+        all_xi_break_penalty=8.0,
+        added_xi_chi_bonus=0.65,
+        baopai_min_copies=1,
+    ),
+    "stealth": AIPersonality(
+        key="stealth",
+        name="沉稳闷牌",
+        badge="闷牌",
+        description="少吃牌少露底，重暗坎与对子，伺机憋大听",
+        wait_mode="balanced",
+        xi_weight=1.0,
+        held_kan_bonus=36.0,
+        partial_weight=1.45,
+        pair_bonus=2.5,
+        chi_bias=-6.5,
+        zero_xi_chi_penalty=7.5,
+        all_xi_break_penalty=4.0,
+        added_xi_chi_bonus=0.2,
+        baopai_min_copies=3,
+    ),
+}
+
+DEFAULT_PERSONALITY = AI_PERSONALITIES["balanced"]
+
+
+def resolve_personality(personality) -> AIPersonality:
+    if personality is None:
+        return DEFAULT_PERSONALITY
+    if isinstance(personality, AIPersonality):
+        return personality
+    if personality in AI_PERSONALITIES:
+        return AI_PERSONALITIES[personality]
+    raise ValueError(f"未知 AI 性格: {personality}")
+
+
+def meld_shape_score(xi, xi_weight=0.7):
+    return 24.0 + xi * xi_weight
+
+
+def _shape_evaluator(state, passed_chi, personality=None):
+    """不重叠地组合面子与搭子，用未见张数与性格权重给牌型评分。"""
+    p = resolve_personality(personality)
     unseen = tuple(max(0, 4 - count) for count in state.visible_counts)
     full = [[] for _ in range(20)]
     partial = {}
@@ -82,7 +170,7 @@ def _shape_evaluator(state, passed_chi):
             completion_xi = (rules.SAME_CARDS_SCORE[(bool(missing % 2), missing // 2 + 1 in (2, 7, 10))][0]
                              if kind == "坎" else xi)
             can_chi = (missing // 2 + 1, bool(missing % 2)) not in passed_chi
-            value = unseen[missing] * (1.0 + completion_xi * 0.08)
+            value = unseen[missing] * (1.0 + completion_xi * 0.08 * (p.xi_weight / 0.7))
             if kind != "坎" and not can_chi:
                 value *= 0.2
             completions[missing] = max(completions.get(missing, 0), value)
@@ -91,8 +179,10 @@ def _shape_evaluator(state, passed_chi):
         potential = sum(completions.values())
         if potential:
             required = tuple(sorted(Counter(used).items()))
+            is_same_pair = (len(used) == 2 and used[0] == used[1])
+            bonus = p.pair_bonus if is_same_pair else 0.0
             for first in set(used):
-                pairs[first].append((required, 6.0 + min(potential, 8.0) * 1.6))
+                pairs[first].append((required, 6.0 + bonus + min(potential, 8.0) * p.partial_weight))
 
     @lru_cache(maxsize=None)
     def pack(counts, need_pair):
@@ -105,13 +195,13 @@ def _shape_evaluator(state, passed_chi):
         if need_pair and counts[first] >= 2:
             left = list(counts)
             left[first] -= 2
-            best = max(best, 16.0 + pack(tuple(left), False))
+            best = max(best, 16.0 + p.pair_bonus + pack(tuple(left), False))
         for required, xi in full[first]:
             if all(counts[index] >= number for index, number in required):
                 left = list(counts)
                 for index, number in required:
                     left[index] -= number
-                best = max(best, meld_shape_score(xi) + pack(tuple(left), need_pair))
+                best = max(best, meld_shape_score(xi, p.xi_weight) + pack(tuple(left), need_pair))
         for required, score in pairs[first]:
             if all(counts[index] >= number for index, number in required):
                 left = list(counts)
@@ -130,10 +220,23 @@ def _shape_evaluator(state, passed_chi):
             if number >= 3:
                 value, upper = index // 2 + 1, bool(index % 2)
                 xi = rules.SAME_CARDS_SCORE[(upper, value in (2, 7, 10))][1]
-                held_score += 30.0 + xi * 0.7 + unseen[index] * 0.4
+                held_score += p.held_kan_bonus + xi * p.xi_weight + unseen[index] * 0.4
                 counts[index] -= 3
         return held_score + pack(tuple(counts), need_pair)
     return evaluate
+
+
+def _position_rank_key(outcome, personality: AIPersonality):
+    """按 AI 性格决定听牌/未听时的核心排序维度。"""
+    copies = outcome["winning_copies"]
+    hu_value = outcome["hu_value"]
+    shape = outcome["shape_score"]
+    if personality.wait_mode == "fast":
+        return (bool(copies), copies, hu_value, shape)
+    if personality.wait_mode == "big":
+        avg = (hu_value / copies) if copies else 0.0
+        return (bool(copies), avg, hu_value, copies, shape)
+    return (bool(copies), hu_value, copies, shape)
 
 
 class AI:
@@ -157,11 +260,22 @@ class AI:
         return ok
 
     @staticmethod
-    def want_baopai(player, public_state=None):
-        """AI 是否爆牌: 存在仍有未见张数的有效听牌时爆牌(爆牌加一档)"""
-        if public_state is not None:
-            return bool(player.get_waiting_details(public_state))
-        return player.is_ready()
+    def want_baopai(player, public_state=None, personality=None):
+        """AI 是否爆牌: 结合性格的活张门槛与爆牌前后真实档位增益判断。"""
+        p = resolve_personality(personality)
+        if public_state is None:
+            return player.is_ready()
+        normal_waits = player.get_waiting_details(public_state)
+        total_copies = sum(w[2] for w in normal_waits)
+        if total_copies < p.baopai_min_copies:
+            return False
+        # 仅当爆牌确实能提高平均得点（未全员 5 档封顶）时才爆牌
+        sim = player.copy_for_analysis()
+        sim.baopai = True
+        bao_waits = sim.get_waiting_details(public_state)
+        normal_val = sum(w[2] * w[5] for w in normal_waits)
+        bao_val = sum(w[2] * w[5] for w in bao_waits)
+        return bao_val > normal_val
 
     @staticmethod
     def want_peng(player):
@@ -209,27 +323,38 @@ class AI:
         return max(chi_plans, key=plan_score)
 
     @staticmethod
-    def evaluate_chi_options(player, target_card, chi_plans, public_state):
+    def evaluate_chi_options(player, target_card, chi_plans, public_state, personality=None):
         """评估“不吃”与每种合法吃法(含吃完后的最优出牌)，供数牌 AI 和教官共用。"""
+        p = resolve_personality(personality)
         passed = player.copy_for_analysis()
         passed.add_passed_chi(target_card)
-        pass_position = AI.evaluate_position(passed, public_state)
+        pass_position = AI.evaluate_position(passed, public_state, personality=p)
         options = [{
             "plan": None,
             "positions": [pass_position],
             "added_xi": 0,
             "hu_now": None,
         }]
+        all_pub_xi = bool(player.public_cards) and all(
+            rules.get_group_xi(g[0], g[1:]) > 0 for g in player.public_cards
+        )
         for plan in chi_plans:
             simulated = player.copy_for_analysis()
             simulated.action_chi(target_card, plan, announce=False)
             new_groups = simulated.public_cards[len(player.public_cards):]
             group_xi = [rules.get_group_xi(kind, cards) for kind, *cards in new_groups]
-            positions = AI.evaluate_discards(simulated, public_state)
+            positions = AI.evaluate_discards(simulated, public_state, personality=p)
             # 新增副露与手里的成组牌同样计入组合潜力，才能跨吃法和过吃比较。
-            fixed_shape = sum(meld_shape_score(xi) for xi in group_xi)
+            fixed_shape = sum(meld_shape_score(xi, p.xi_weight) for xi in group_xi)
+            # 性格化的吃牌偏好调整（快胡更愿吃，大牌忌0息破满胡，闷牌厌恶轻易露底）
+            chi_adj = p.chi_bias + sum(group_xi) * p.added_xi_chi_bonus
+            zero_xi_groups = sum(1 for xi in group_xi if xi == 0)
+            if zero_xi_groups:
+                chi_adj -= p.zero_xi_chi_penalty * zero_xi_groups
+                if all_pub_xi:
+                    chi_adj -= p.all_xi_break_penalty
             for choice in positions:
-                choice["shape_score"] += fixed_shape
+                choice["shape_score"] += fixed_shape + chi_adj
             hu_now = None
             if not simulated.raw_cards and simulated.check_hu()[0]:
                 hu_now = simulated.get_hu_scoring()
@@ -242,32 +367,33 @@ class AI:
         return options
 
     @staticmethod
-    def choose_chi_with_state(player, target_card, chi_plans, public_state):
-        """数牌 AI 吃牌决策: 统一比较不吃与所有合法吃法，避免拆听或负收益乱吃。"""
+    def choose_chi_with_state(player, target_card, chi_plans, public_state, personality=None):
+        """数牌 AI 吃牌决策: 统一比较不吃与所有合法吃法，按性格权衡速度、大番与隐蔽性。"""
         if player.baopai or not chi_plans:
             return None
-        options = AI.evaluate_chi_options(player, target_card, chi_plans, public_state)
+        p = resolve_personality(personality)
+        options = AI.evaluate_chi_options(player, target_card, chi_plans, public_state, personality=p)
 
         def option_rating(option):
             if option["hu_now"] is not None:
                 return (2, option["hu_now"]["tier"], option["hu_now"]["xi"])
             best_pos = max(
                 option["positions"],
-                key=lambda c: (bool(c["winning_copies"]), c["hu_value"], c["winning_copies"], c["shape_score"]),
+                key=lambda c: _position_rank_key(c, p),
                 default=None,
             )
             if best_pos is None:
                 return (0,)
             # 同分时略偏向“不吃”(plan is None)，避免零收益暴露牌型
-            return (1, bool(best_pos["winning_copies"]), best_pos["hu_value"],
-                    best_pos["winning_copies"], best_pos["shape_score"], option["plan"] is None)
+            return (1, *_position_rank_key(best_pos, p), option["plan"] is None)
 
         best = max(options, key=option_rating)
         return best["plan"]
 
     @staticmethod
-    def evaluate_position(player, public_state):
+    def evaluate_position(player, public_state, personality=None):
         """评估当前手牌的有效待牌和组合潜力，不执行出牌。"""
+        p = resolve_personality(personality)
         waits = []
         wait_details = []
         copies, hu_value = 0, 0
@@ -285,16 +411,24 @@ class AI:
                 wait_details.append((value, upper, remaining, scoring["xi"], scoring["tier"], points))
                 copies += remaining
                 hu_value += remaining * points
-        shape = _shape_evaluator(public_state, player.passed_chi)
+        shape = _shape_evaluator(public_state, player.passed_chi, personality=p)
+        shape_score = shape(player.raw_cards, player.has_four_group())
+        if p.red_bonus_weight > 0.0:
+            red_total = player.count_red_all()
+            if rules.get_red_bonus(red_total) > 0:
+                shape_score += p.red_bonus_weight
+            elif red_total == 2:
+                shape_score -= p.red_bonus_weight * 0.6
         return {"waiting_cards": tuple(waits), "waiting_details": tuple(wait_details),
                 "winning_copies": copies, "hu_value": hu_value,
-                "shape_score": shape(player.raw_cards, player.has_four_group())}
+                "shape_score": shape_score}
 
     @staticmethod
-    def evaluate_discards(player, public_state=None):
+    def evaluate_discards(player, public_state=None, personality=None):
         """模拟每种出牌，不修改真实手牌；返回胡牌机会和组合评分。"""
         if player.baopai or not player.raw_cards:
             return []
+        p = resolve_personality(personality)
         if public_state is None:
             visible = player.raw_cards + [c for group in player.public_cards for c in group[1:]]
             public_state = PublicState.from_cards(visible)
@@ -308,22 +442,20 @@ class AI:
             simulated = player.copy_for_analysis()
             simulated.discard_card(card)
             # 模拟出牌也产生过吃；对应搭子不再按能自由吃牌估值。
-            outcome = AI.evaluate_position(simulated, public_state)
-            copies = outcome["winning_copies"]
+            outcome = AI.evaluate_position(simulated, public_state, personality=p)
             outcome["card"] = card
-            outcome["rank"] = (bool(copies), outcome["hu_value"], copies,
-                               outcome["shape_score"], -player._card_value(card))
+            outcome["rank"] = (*_position_rank_key(outcome, p), -player._card_value(card))
             candidates.append(outcome)
         return candidates
 
     @staticmethod
-    def select_discard(player, public_state=None):
+    def select_discard(player, public_state=None, personality=None):
         """只选择，不执行出牌。"""
-        candidates = AI.evaluate_discards(player, public_state)
+        candidates = AI.evaluate_discards(player, public_state, personality=personality)
         return max(candidates, key=lambda choice: choice["rank"])["card"] if candidates else None
 
     @staticmethod
-    def choose_discard(player, public_state=None):
+    def choose_discard(player, public_state=None, personality=None):
         """选择并打出，仍通过公共出牌方法记录过吃。"""
-        card = AI.select_discard(player, public_state)
+        card = AI.select_discard(player, public_state, personality=personality)
         return player.discard_card(card) if card is not None else None

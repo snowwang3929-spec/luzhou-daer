@@ -5,3 +5,6 @@ __pycache__/
 
 # PyCharm local config (machine-specific, no need to commit)
 .idea/
+
+# Local runtime mistake book data
+mistake_book.json

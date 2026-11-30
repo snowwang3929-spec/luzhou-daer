@@ -32,6 +32,9 @@
     <div id="table-wrap">
       <canvas id="table-canvas"></canvas>
 
+      <!-- 2×10 实战记牌助手浮层（默认收起） -->
+      <div id="counter-panel" class="counter-panel hidden"></div>
+
       <!-- 吃牌选择浮条 -->
       <div id="chi-overlay" class="table-overlay hidden">
         <div id="chi-strip" class="chi-strip"></div>
@@ -40,7 +43,8 @@
       <!-- 局末亮牌控制条 -->
       <div id="showdown-overlay" class="table-overlay hidden">
         <div class="showdown-bar">
-          <button id="btn-showdown-detail" class="pill-btn accent">结算明细 / 复盘</button>
+          <button id="btn-showdown-detail" class="pill-btn accent">结算明细</button>
+          <button id="btn-showdown-review" class="pill-btn">可视化复盘</button>
           <button id="btn-showdown-next" class="pill-btn jade">开始下一局</button>
         </div>
       </div>
@@ -58,11 +62,14 @@
       <div class="bar-right">
         <button id="btn-sort" class="pill-btn">理牌</button>
         <button id="btn-unstack" class="pill-btn">展开</button>
+        <button id="btn-counter" class="pill-btn">记牌器</button>
+        <button id="btn-review" class="pill-btn">本局复盘</button>
+        <button id="btn-training" class="pill-btn" style="color: var(--gold);">残局/错题</button>
         <button id="btn-coach" class="pill-btn">AI 教官</button>
         <button id="btn-log" class="pill-btn">日志</button>
         <button id="btn-sound" class="pill-btn">音效:开</button>
         <button id="btn-fullscreen" class="pill-btn">全屏</button>
-        <button id="btn-setup" class="pill-btn accent">开局设置</button>
+        <button id="btn-setup" class="pill-btn accent">设置</button>
       </div>
     </div>
   </div>
@@ -70,8 +77,11 @@
   <!-- AI 教官侧边抽屉 -->
   <aside id="drawer-coach" class="drawer hidden">
     <div class="drawer-header">
-      <span class="drawer-title">AI 教官 · 实时分析与复盘</span>
-      <button id="btn-close-coach" class="pill-btn">收起</button>
+      <span class="drawer-title">AI 教官 · 实时提示</span>
+      <div style="display:flex; gap:6px;">
+        <button id="btn-open-visual-review" class="pill-btn accent" style="font-size:11px;">可视化复盘</button>
+        <button id="btn-close-coach" class="pill-btn">收起</button>
+      </div>
     </div>
     <div class="drawer-body">
       <div class="coach-modes">
@@ -95,7 +105,7 @@
         <pre id="coach-full-details" class="coach-detail-pre">等待操作...</pre>
       </details>
       <div style="font-size: 12px; color: var(--gold); font-weight: 700; margin: 10px 0 4px;">
-        本局决策复盘（<span id="coach-review-count">0</span>）
+        本局决策记录（<span id="coach-review-count">0</span>）
       </div>
       <div id="coach-reviews"></div>
     </div>
@@ -117,7 +127,7 @@
     <div class="modal-card">
       <div class="modal-header">
         <span class="modal-title">泸州大贰 · 老八开</span>
-        <span style="font-size: 12px; color: var(--muted);">单机离线网页版</span>
+        <span style="font-size: 12px; color: var(--muted);">单机离线 · 电脑/手机通用</span>
       </div>
       <div class="modal-body">
         <div class="setting-row">
@@ -144,6 +154,21 @@
             <button class="opt-btn" data-val="legacy">休闲（基础）</button>
           </div>
         </div>
+        <div class="setting-row" style="flex-direction: column; align-items: stretch; gap: 6px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+            <span class="setting-label">对手性格</span>
+            <div class="setting-options" data-group="aiPersonality">
+              <button class="opt-btn selected" data-val="random">随机混搭</button>
+              <button class="opt-btn" data-val="balanced">均衡</button>
+              <button class="opt-btn" data-val="fast">快胡</button>
+              <button class="opt-btn" data-val="big">大牌</button>
+              <button class="opt-btn" data-val="stealth">闷牌</button>
+            </div>
+          </div>
+          <div id="setup-persona-desc" style="font-size: 11px; color: var(--teal);">
+            两位 AI 随机分配不同牌风（如快胡 + 大牌），最贴近真实牌桌
+          </div>
+        </div>
         <div class="setting-row">
           <span class="setting-label">出牌节奏</span>
           <div class="setting-options" data-group="speed">
@@ -156,7 +181,7 @@
           <span class="setting-label">辅助功能</span>
           <div class="setting-options">
             <label style="font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer;">
-              <input id="setup-coach" type="checkbox" checked /> 启用 AI 教官推荐
+              <input id="setup-coach" type="checkbox" checked /> 实战提示边框（局后默认可复盘）
             </label>
             <label style="font-size: 13px; display: flex; align-items: center; gap: 6px; cursor: pointer; margin-left: 10px;">
               <input id="setup-sound" type="checkbox" checked /> 牌桌音效
@@ -164,9 +189,12 @@
           </div>
         </div>
       </div>
-      <div class="modal-footer">
-        <button id="btn-setup-cancel" class="pill-btn hidden">返回当前牌局</button>
-        <button id="btn-setup-start" class="pill-btn accent" style="padding: 8px 22px; font-size: 14px;">开始对战</button>
+      <div class="modal-footer" style="justify-content: space-between; flex-wrap: wrap;">
+        <button id="btn-setup-training" class="pill-btn" style="color: var(--gold);">残局挑战 / 错题本</button>
+        <div style="display:flex; gap:8px;">
+          <button id="btn-setup-cancel" class="pill-btn hidden">返回牌局</button>
+          <button id="btn-setup-start" class="pill-btn accent" style="padding: 8px 22px; font-size: 14px;">开始对战</button>
+        </div>
       </div>
     </div>
   </div>
@@ -182,6 +210,12 @@
       <div id="summary-footer" class="modal-footer"></div>
     </div>
   </div>
+
+  <!-- 可视化局后复盘仪 -->
+  <div id="modal-review" class="modal-backdrop hidden"></div>
+
+  <!-- 残局挑战 & 实战错题本训练室 -->
+  <div id="modal-training" class="modal-backdrop hidden"></div>
 
   <script type="module" src="./src/ui/app.js"></script>
 </body>

@@ -461,8 +461,13 @@ export class TableRenderer {
     ctx.fillText(`P${player.playerId}`, ax, ay);
 
     const role = isLeft ? '上家' : '下家';
+    const persona =
+      typeof state.game.getAiPersonality === 'function'
+        ? state.game.getAiPersonality(player.playerId)
+        : null;
+    const badgeTag = persona ? `·${persona.badge}` : '';
     ctx.font = `bold 12px ${UI_FONT_FAMILY}`;
-    ctx.fillText(`${role} · 玩家${player.playerId}`, ax, y + 52);
+    ctx.fillText(`${role}${badgeTag} · P${player.playerId}`, ax, y + 52);
 
     const scoreStr = `${player.totalScore >= 0 ? '+' : ''}${player.totalScore}点 · ${player.rawCards.length}张`;
     ctx.fillStyle = player.totalScore > 0 ? COLORS.gold : COLORS.muted;

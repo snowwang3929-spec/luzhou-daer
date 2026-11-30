@@ -232,13 +232,13 @@ class GUISmokeTests(unittest.TestCase):
             self.assertFalse(ui._coach_enabled)
             ui._toggle_coach()
             self.assertTrue(ui._coach_enabled)
-            # AI 教官现在在独立小窗中，不占用主牌桌的副露行
-            self.assertIsNotNone(ui._coach_window)
-            self.assertFalse(ui._coach_window_visible())
-            ui._toggle_coach_window()
-            self.assertTrue(ui._coach_window_visible())
-            ui._toggle_coach_window()
-            self.assertFalse(ui._coach_window_visible())
+            # 局后可视化复盘仪可独立打开并支持放大（不设 transient），关闭后自动清理
+            studio = ui._show_coach_details()
+            self.assertIsNotNone(studio)
+            self.assertEqual(studio.win.resizable(), (1, 1))
+            self.assertEqual(studio.win.transient(), "")
+            studio.close()
+            self.assertIsNone(ui._review_studio)
         finally:
             root.destroy()
 

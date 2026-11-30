@@ -1,27 +1,41 @@
 // ==========================================
-// 泸州大贰 - 网页/PWA 主控制器（触控交互 + 游戏桥接 + 教官/结算）
+// 泸州大贰 - 网页/PWA 主控制器（触控 + 多性格AI + 记牌器 + 复盘仪 + 训练室）
 // ==========================================
 
-import { charOfFace } from '../core/card.js';
-import { BaopaiCoach, ChiCoach, DiscardCoach } from '../core/coach.js';
-import { GameAborted, GameCore } from '../core/game_core.js';
+import { charOfFace, compareTuples } from '../core/card.js';
+import { AI_PERSONALITIES } from '../core/ai.js';
+import { BaopaiCoach, ChiCoach, DiscardCoach, faceKey } from '../core/coach.js';
+import { computeCardCounterState } from '../core/counter.js';
+import { GameAborted, GameCore, assignAiPersonalities } from '../core/game_core.js';
+import { MistakeBook, snapshotFromPlayer } from '../core/training.js';
+import { CardCounterPanel } from './counter_panel.js';
+import { ReviewStudio } from './review_studio.js';
 import { SoundEngine } from './sound.js';
 import { COLORS, TableRenderer, buildDefaultColumns } from './table_renderer.js';
+import { TrainingStudio } from './training_studio.js';
 
-const STORAGE_KEY = 'luzhou_daer_cfg_v1';
+const STORAGE_KEY = 'luzhou_daer_cfg_v2';
 
 const DEFAULT_CFG = {
   totalRounds: 3,
   humanId: 1,
   aiStrategy: 'counting',
-  speed: 1.0,
+  aiPersonality: 'random',
+  speed: 1,
   coachEnabled: true,
   soundEnabled: true,
 };
 
+const PERSONA_DESCS = {
+  random: '两位 AI 随机分配不同牌风（如快胡 + 大牌），最贴近真实牌桌',
+  ...Object.fromEntries(
+    Object.values(AI_PERSONALITIES).map((p) => [p.key, `${p.name}：${p.description}`])
+  ),
+};
+
 function loadConfig() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('luzhou_daer_cfg_v1');
     if (raw) return { ...DEFAULT_CFG, ...JSON.parse(raw) };
   } catch {
     // ignore
@@ -41,6 +55,7 @@ class WebGameUI {
   constructor() {
     this.cfg = loadConfig();
     this.sound = new SoundEngine(this.cfg.soundEnabled);
+    this.mistakeBook = new MistakeBook();
     this.canvas = document.getElementById('table-canvas');
     this.renderer = new TableRenderer(this.canvas);
 
@@ -81,21 +96,44 @@ class WebGameUI {
     this.logLines = [];
 
     this._cacheDom();
+    this._registerServiceWorker();
+    // 若浏览器仍缓存了旧版 index.html 导致新版按钮缺失，自动强制刷新一次拿到新版壳页
+    if (!this.el.btnCounter || !this.el.btnTraining || !this.el.btnReview) {
+      if (!sessionStorage.getItem('daer_shell_reloaded')) {
+        sessionStorage.setItem('daer_shell_reloaded', '1');
+        window.location.reload();
+      }
+      return;
+    }
+    sessionStorage.removeItem('daer_shell_reloaded');
+    this._initModules();
     this._bindEvents();
     this._initSetupModal();
-    this._registerServiceWorker();
 
-    // 先初始化一局占位状态用于背景预览
     this._initIdleGame();
     this.render();
   }
 
+  _ensureMount(id, className, parent) {
+    let node = document.getElementById(id);
+    if (!node) {
+      node = document.createElement('div');
+      node.id = id;
+      node.className = className;
+      (parent || document.body).appendChild(node);
+    }
+    return node;
+  }
+
   _cacheDom() {
+    const tableWrap = document.getElementById('table-wrap') || document.body;
     this.el = {
+      counterPanel: this._ensureMount('counter-panel', 'counter-panel hidden', tableWrap),
       chiOverlay: document.getElementById('chi-overlay'),
       chiStrip: document.getElementById('chi-strip'),
       showdownOverlay: document.getElementById('showdown-overlay'),
       btnShowdownDetail: document.getElementById('btn-showdown-detail'),
+      btnShowdownReview: document.getElementById('btn-showdown-review'),
       btnShowdownNext: document.getElementById('btn-showdown-next'),
       badgePlayer: document.getElementById('badge-player'),
       statScore: document.getElementById('stat-score'),
@@ -104,12 +142,16 @@ class WebGameUI {
       statBanned: document.getElementById('stat-banned'),
       btnSort: document.getElementById('btn-sort'),
       btnUnstack: document.getElementById('btn-unstack'),
+      btnCounter: document.getElementById('btn-counter'),
+      btnReview: document.getElementById('btn-review'),
+      btnTraining: document.getElementById('btn-training'),
       btnCoach: document.getElementById('btn-coach'),
       btnLog: document.getElementById('btn-log'),
       btnSound: document.getElementById('btn-sound'),
       btnFullscreen: document.getElementById('btn-fullscreen'),
       btnSetup: document.getElementById('btn-setup'),
       drawerCoach: document.getElementById('drawer-coach'),
+      btnOpenVisualReview: document.getElementById('btn-open-visual-review'),
       btnCloseCoach: document.getElementById('btn-close-coach'),
       chkCoachHighlight: document.getElementById('chk-coach-highlight'),
       coachTitle: document.getElementById('coach-title'),
@@ -121,8 +163,10 @@ class WebGameUI {
       btnCloseLog: document.getElementById('btn-close-log'),
       logContent: document.getElementById('log-content'),
       modalSetup: document.getElementById('modal-setup'),
+      setupPersonaDesc: document.getElementById('setup-persona-desc'),
       setupCoach: document.getElementById('setup-coach'),
       setupSound: document.getElementById('setup-sound'),
+      btnSetupTraining: document.getElementById('btn-setup-training'),
       btnSetupCancel: document.getElementById('btn-setup-cancel'),
       btnSetupStart: document.getElementById('btn-setup-start'),
       modalSummary: document.getElementById('modal-summary'),
@@ -130,10 +174,32 @@ class WebGameUI {
       summaryBody: document.getElementById('summary-body'),
       summaryFooter: document.getElementById('summary-footer'),
       btnSummaryClose: document.getElementById('btn-summary-close'),
+      modalReview: this._ensureMount('modal-review', 'modal-backdrop hidden', document.body),
+      modalTraining: this._ensureMount('modal-training', 'modal-backdrop hidden', document.body),
       btnEnterLandscape: document.getElementById('btn-enter-landscape'),
       btnSkipPortrait: document.getElementById('btn-skip-portrait'),
       updateToast: document.getElementById('update-toast'),
     };
+  }
+
+  _initModules() {
+    this.counterPanel = new CardCounterPanel(this.el.counterPanel, {
+      onClose: () => this._updateToolbarState(),
+    });
+    this.trainingStudio = new TrainingStudio(this.el.modalTraining, {
+      mistakeBook: this.mistakeBook,
+      sound: this.sound,
+      onMistakeBookChange: () => this._updateToolbarState(),
+      onClose: () => this._updateToolbarState(),
+    });
+    this.reviewStudio = new ReviewStudio(this.el.modalReview, {
+      mistakeBook: this.mistakeBook,
+      onReplayStep: (puzzle) => {
+        this.trainingStudio.open({ initialTab: 'puzzles', customPuzzle: puzzle });
+      },
+      onBookmarkChange: () => this._updateToolbarState(),
+      onClose: () => this._updateToolbarState(),
+    });
   }
 
   get humanIndex() {
@@ -158,6 +224,7 @@ class WebGameUI {
       humanId: this.cfg.humanId,
       totalRounds: this.cfg.totalRounds,
       ui: this,
+      aiPersonalities: assignAiPersonalities(this.cfg.humanId, this.cfg.aiPersonality),
     });
   }
 
@@ -166,23 +233,30 @@ class WebGameUI {
     window.addEventListener('resize', () => this.render());
     window.addEventListener('orientationchange', () => setTimeout(() => this.render(), 120));
 
-    // 解锁移动端音频
     const unlockOnce = () => {
       this.sound.unlock();
       window.removeEventListener('pointerdown', unlockOnce);
     };
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
 
-    // Canvas 统一 Pointer Events（完美兼容手指触控 + 鼠标）
     this.canvas.addEventListener('pointerdown', (e) => this._onPointerDown(e));
     this.canvas.addEventListener('pointermove', (e) => this._onPointerMove(e));
     this.canvas.addEventListener('pointerup', (e) => this._onPointerUp(e));
     this.canvas.addEventListener('pointercancel', () => this._onPointerCancel());
     this.canvas.addEventListener('dblclick', (e) => this._onDoubleClick(e));
 
-    // 底部工具栏
     this.el.btnSort.addEventListener('click', () => this.autoSortHand());
     this.el.btnUnstack.addEventListener('click', () => this.unstackHand());
+    this.el.btnCounter.addEventListener('click', () => this._toggleCardCounter());
+    this.el.btnReview.addEventListener('click', () => this._openReviewStudio());
+    this.el.btnOpenVisualReview.addEventListener('click', () => {
+      this._closeDrawers();
+      this._openReviewStudio();
+    });
+    this.el.btnTraining.addEventListener('click', () => {
+      const tab = this.mistakeBook.pendingCount() > 0 ? 'mistakes' : 'puzzles';
+      this.trainingStudio.open({ initialTab: tab });
+    });
     this.el.btnCoach.addEventListener('click', () => this._toggleDrawer('coach'));
     this.el.btnCloseCoach.addEventListener('click', () => this._closeDrawers());
     this.el.btnLog.addEventListener('click', () => this._toggleDrawer('log'));
@@ -191,11 +265,10 @@ class WebGameUI {
     this.el.btnFullscreen.addEventListener('click', () => this._toggleFullscreenLandscape());
     this.el.btnSetup.addEventListener('click', () => this._openSetupModal(true));
 
-    // 教官模式与高亮开关
-    document.querySelectorAll('.mode-chip').forEach((btn) => {
+    document.querySelectorAll('#drawer-coach .mode-chip').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.coachMode = btn.dataset.mode;
-        document.querySelectorAll('.mode-chip').forEach((b) =>
+        document.querySelectorAll('#drawer-coach .mode-chip').forEach((b) =>
           b.classList.toggle('active', b.dataset.mode === this.coachMode)
         );
         this._refreshCoachViews();
@@ -212,7 +285,6 @@ class WebGameUI {
       this.render();
     });
 
-    // 竖屏提示按钮
     this.el.btnEnterLandscape.addEventListener('click', async () => {
       await this._toggleFullscreenLandscape(true);
     });
@@ -221,14 +293,18 @@ class WebGameUI {
       this.render();
     });
 
-    // 结算弹窗关闭回到牌桌查看亮牌
     this.el.btnSummaryClose.addEventListener('click', () => {
       this.el.modalSummary.classList.add('hidden');
     });
 
-    // 键盘快捷键（电脑端兼顾）
     window.addEventListener('keydown', (e) => {
-      if (!this.el.modalSetup.classList.contains('hidden')) return;
+      if (
+        !this.el.modalSetup.classList.contains('hidden') ||
+        !this.el.modalReview.classList.contains('hidden') ||
+        !this.el.modalTraining.classList.contains('hidden')
+      ) {
+        return;
+      }
       if (e.key === 'Enter' || e.key === ' ') {
         if (!this.waiting) return;
         if (this.discardMode && this.selectedCardIdx !== null) {
@@ -264,14 +340,21 @@ class WebGameUI {
         totalRounds: String(this.cfg.totalRounds),
         humanId: String(this.cfg.humanId),
         aiStrategy: String(this.cfg.aiStrategy),
-        speed: String(this.cfg.speed),
+        aiPersonality: String(this.cfg.aiPersonality || 'random'),
+        speed: String(Number(this.cfg.speed)),
       };
       document.querySelectorAll('.setting-options[data-group]').forEach((group) => {
         const key = group.dataset.group;
         group.querySelectorAll('.opt-btn').forEach((btn) => {
-          btn.classList.toggle('selected', btn.dataset.val === map[key]);
+          const match =
+            key === 'speed'
+              ? Number(btn.dataset.val) === Number(this.cfg.speed)
+              : btn.dataset.val === map[key];
+          btn.classList.toggle('selected', match);
         });
       });
+      this.el.setupPersonaDesc.textContent =
+        PERSONA_DESCS[this.cfg.aiPersonality] || PERSONA_DESCS.random;
       this.el.setupCoach.checked = this.cfg.coachEnabled;
       this.el.setupSound.checked = this.cfg.soundEnabled;
     };
@@ -290,6 +373,13 @@ class WebGameUI {
     });
 
     syncOptionButtons();
+
+    this.el.btnSetupTraining.addEventListener('click', () => {
+      this.el.modalSetup.classList.add('hidden');
+      this.trainingStudio.open({
+        initialTab: this.mistakeBook.pendingCount() > 0 ? 'mistakes' : 'puzzles',
+      });
+    });
 
     this.el.btnSetupCancel.addEventListener('click', () => {
       this.el.modalSetup.classList.add('hidden');
@@ -314,6 +404,29 @@ class WebGameUI {
     this.el.modalSetup.classList.remove('hidden');
   }
 
+  _toggleCardCounter() {
+    this.counterPanel.toggle();
+    if (this.counterPanel.visible) {
+      this._syncCardCounter();
+    }
+    this._updateToolbarState();
+  }
+
+  _syncCardCounter() {
+    if (!this.counterPanel.visible || !this.game) return;
+    const activeCard =
+      this.lastAction &&
+      (this.lastAction.action === 'draw' || this.lastAction.action === 'discard')
+        ? this.lastAction.card
+        : null;
+    const state = computeCardCounterState(this.game, this.humanPlayer, activeCard);
+    this.counterPanel.update(state);
+  }
+
+  _openReviewStudio() {
+    this.reviewStudio.open(this.coachReviews, this.coachMode);
+  }
+
   async _toggleFullscreenLandscape(forceEnter = false) {
     try {
       if (!document.fullscreenElement || forceEnter) {
@@ -327,7 +440,7 @@ class WebGameUI {
         await document.exitFullscreen();
       }
     } catch {
-      // 部分浏览器限制全屏/旋转锁，忽略即可
+      // ignore
     }
     this.render();
   }
@@ -364,10 +477,30 @@ class WebGameUI {
   _updateToolbarState() {
     const coachOpen = !this.el.drawerCoach.classList.contains('hidden');
     const logOpen = !this.el.drawerLog.classList.contains('hidden');
+    const counterOpen = this.counterPanel.visible;
+
     this.el.btnCoach.classList.toggle('active', coachOpen || this.coachEnabled);
     this.el.btnCoach.textContent = coachOpen ? '教官(开)' : 'AI 教官';
     this.el.btnLog.classList.toggle('active', logOpen);
+    this.el.btnCounter.classList.toggle('active', counterOpen);
+    this.el.btnCounter.textContent = counterOpen ? '记牌器(开)' : '记牌器';
     this.el.btnSound.textContent = this.sound.enabled ? '音效:开' : '音效:关';
+
+    const totalSteps = this.coachReviews.length;
+    const errSteps = this.coachReviews.filter((r) => !r.correct).length;
+    if (errSteps > 0) {
+      this.el.btnReview.textContent = `复盘(❗${errSteps})`;
+      this.el.btnReview.style.color = '#ff9b8f';
+    } else if (totalSteps > 0) {
+      this.el.btnReview.textContent = `复盘(${totalSteps})`;
+      this.el.btnReview.style.color = 'var(--teal)';
+    } else {
+      this.el.btnReview.textContent = '本局复盘';
+      this.el.btnReview.style.color = 'var(--teal)';
+    }
+
+    const pending = this.mistakeBook.pendingCount();
+    this.el.btnTraining.textContent = pending > 0 ? `残局/错题(${pending})` : '残局/错题';
   }
 
   // ================= 比赛启动与中止 =================
@@ -405,11 +538,16 @@ class WebGameUI {
     for (const seat of [1, 2, 3]) {
       if (seat !== this.cfg.humanId) aiStrategies[seat] = this.cfg.aiStrategy;
     }
+    const aiPersonalities = assignAiPersonalities(
+      this.cfg.humanId,
+      this.cfg.aiPersonality || 'random'
+    );
     this.game = new GameCore({
       humanId: this.cfg.humanId,
       totalRounds: this.cfg.totalRounds,
       ui: this,
       aiStrategies,
+      aiPersonalities,
     });
     this.game._logHandler = (msg) => this.appendLog(msg);
 
@@ -541,7 +679,6 @@ class WebGameUI {
     this.sound.unlock();
     const pt = this.renderer.clientToVirtual(e.clientX, e.clientY);
 
-    // 1. 悬浮动作按钮（胡/爆/过/出）
     const actionBox = this.renderer.findActionAt(pt.x, pt.y);
     if (actionBox) {
       if (actionBox.id === 'discard') {
@@ -552,7 +689,6 @@ class WebGameUI {
       return;
     }
 
-    // 2. 命中手牌
     const hit = this.renderer.findCardAt(pt.x, pt.y);
     if (!hit) {
       if (this.selectedCardIdx !== null) {
@@ -615,7 +751,6 @@ class WebGameUI {
       return;
     }
 
-    // 轻点逻辑：出牌模式下点一次选中、再点一次打出
     if (this.discardMode) {
       if (this.selectedCardIdx === drag.idx) {
         this._confirmDiscard(card);
@@ -751,7 +886,11 @@ class WebGameUI {
       this.stamp = null;
     }
 
-    const who = player ? (player.isHuman ? '你' : `AI 玩家 ${player.playerId}`) : '';
+    const who = player
+      ? player.isHuman
+        ? '你'
+        : `AI 玩家 ${player.playerId}[${this.game.getAiPersonality(player.playerId).badge}]`
+      : '';
     let detail = names[action] || action;
     if (isAutoDrop && card) detail = `无可操作，自动丢出「${card.char}」`;
     else if (card) detail = `${detail}「${card.char}」`;
@@ -771,6 +910,7 @@ class WebGameUI {
 
   async askBaopai(player) {
     const publicState = this.game._aiPublicState(player);
+    const snapshot = snapshotFromPlayer(player, publicState, { kind: 'baopai' });
     const coach = new BaopaiCoach(player, publicState);
     this.baopaiCoach = coach;
     this._refreshCoachViews();
@@ -787,10 +927,21 @@ class WebGameUI {
     }
     const chose = result[0] === 'baopai';
     const rec = coach.recommendBaopai();
+    const correct = chose === rec;
     const review =
       (chose ? '你选爆牌 · ' : '你选不爆牌 · ') +
-      (chose === rec ? '符合建议。' : rec ? '建议爆牌可提高档位。' : '不爆牌更稳妥。');
-    this._addCoachReview('开局爆牌', review, coach, this.coachMode);
+      (correct ? '符合建议。' : rec ? '建议爆牌可提高档位。' : '不爆牌更稳妥。');
+    this._addCoachReview({
+      action: '开局爆牌',
+      kind: 'baopai',
+      label: chose ? '爆牌' : '不爆牌',
+      chosen: chose,
+      correct,
+      review,
+      coach,
+      mode: this.coachMode,
+      snapshot,
+    });
     return chose;
   }
 
@@ -821,6 +972,11 @@ class WebGameUI {
       card: target,
     };
     const publicState = this.game._aiPublicState(player, target);
+    const snapshot = snapshotFromPlayer(player, publicState, {
+      kind: 'chi',
+      targetCard: target,
+      source,
+    });
     const coach = new ChiCoach(player, target, chiPlans, publicState);
     this.chiCoach = coach;
     this._renderChiOverlay();
@@ -835,15 +991,42 @@ class WebGameUI {
       this.el.chiOverlay.classList.add('hidden');
     }
 
+    const best = coach.recommendation(this.coachMode);
+    const correct = compareTuples(chosen.rating(this.coachMode), best.rating(this.coachMode)) === 0;
     const review = coach.review(chosen, this.coachMode);
-    this._addCoachReview('吃牌', review, coach, this.coachMode);
+    const mistake = this.mistakeBook.recordChiMistake(
+      player,
+      target,
+      chiPlans,
+      publicState,
+      coach,
+      chosen,
+      this.coachMode,
+      source
+    );
+    if (mistake) {
+      this.appendLog(`📝 已自动收录实战错题：${mistake.title}`);
+    }
+    this._addCoachReview({
+      action: '吃牌',
+      kind: 'chi',
+      label: chosen.title,
+      chosen,
+      correct,
+      review,
+      coach,
+      mode: this.coachMode,
+      snapshot,
+    });
     return chosen.plan;
   }
 
   async askDiscard(player) {
     this.discardMode = true;
     this.selectedCardIdx = null;
-    this.discardCoach = new DiscardCoach(player, this.game._aiPublicState(player));
+    const publicState = this.game._aiPublicState(player);
+    const snapshot = snapshotFromPlayer(player, publicState, { kind: 'discard' });
+    this.discardCoach = new DiscardCoach(player, publicState);
     this.coachActive = true;
     this._refreshCoachViews();
     this.render();
@@ -856,8 +1039,30 @@ class WebGameUI {
 
     if (result[0] === 'discard') {
       const card = result[1];
+      const recFaces = this.discardCoach.recommendedFaces(this.coachMode);
+      const correct = recFaces.has(faceKey(card));
       const review = this.discardCoach.review(card, this.coachMode);
-      this._addCoachReview('出牌', review, this.discardCoach, this.coachMode);
+      const mistake = this.mistakeBook.recordDiscardMistake(
+        player,
+        publicState,
+        this.discardCoach,
+        card,
+        this.coachMode
+      );
+      if (mistake) {
+        this.appendLog(`📝 已自动收录实战错题：${mistake.title}`);
+      }
+      this._addCoachReview({
+        action: '出牌',
+        kind: 'discard',
+        label: `打 ${card.char}`,
+        chosen: card,
+        correct,
+        review,
+        coach: this.discardCoach,
+        mode: this.coachMode,
+        snapshot,
+      });
       player.discardCard(card);
       this.render();
       return card;
@@ -875,7 +1080,11 @@ class WebGameUI {
     }
     this.render();
 
-    this.el.btnShowdownDetail.textContent = `结算明细 / 复盘 (${this.coachReviews.length})`;
+    const errSteps = this.coachReviews.filter((r) => !r.correct).length;
+    this.el.btnShowdownReview.textContent =
+      errSteps > 0
+        ? `可视化复盘 (❗${errSteps})`
+        : `可视化复盘 (${this.coachReviews.length})`;
     this.el.btnShowdownNext.textContent = report.isFinal ? '查看总成绩' : '开始下一局';
     this.el.showdownOverlay.classList.remove('hidden');
     this._positionOverlayAboveHand(this.el.showdownOverlay);
@@ -891,6 +1100,7 @@ class WebGameUI {
       };
 
       this.el.btnShowdownNext.onclick = done;
+      this.el.btnShowdownReview.onclick = () => this._openReviewStudio();
       this.el.btnShowdownDetail.onclick = () => {
         this._openRoundSummaryModal(report, done);
       };
@@ -999,8 +1209,13 @@ class WebGameUI {
             .map((row) => {
               const cls = row.roundScore > 0 ? 'score-pos' : row.roundScore < 0 ? 'score-neg' : '';
               const delta = row.roundScore > 0 ? `+${row.roundScore}` : `${row.roundScore}`;
+              const tag = row.isHuman
+                ? '（你）'
+                : row.personalityBadge
+                ? ` [${row.personalityBadge}]`
+                : '';
               return `<tr>
-                <td>玩家 ${row.playerId}${row.isHuman ? '（你）' : ''}</td>
+                <td>玩家 ${row.playerId}${tag}</td>
                 <td class="${cls}">${delta}</td>
                 <td><b>${row.totalScore}</b></td>
                 <td>${row.winCount}</td>
@@ -1013,13 +1228,12 @@ class WebGameUI {
 
     this.el.summaryBody.innerHTML = html;
     this.el.summaryFooter.innerHTML = `
-      <button id="btn-open-coach-review" class="pill-btn">打开教官复盘 (${this.coachReviews.length})</button>
+      <button id="btn-open-coach-review" class="pill-btn">可视化局后复盘 (${this.coachReviews.length})</button>
       <button id="btn-modal-next" class="pill-btn jade">${report.isFinal ? '查看总成绩' : '开始下一局'}</button>
     `;
     document.getElementById('btn-open-coach-review').onclick = () => {
       this.el.modalSummary.classList.add('hidden');
-      this.el.drawerCoach.classList.remove('hidden');
-      this._updateToolbarState();
+      this._openReviewStudio();
     };
     document.getElementById('btn-modal-next').onclick = onProceed;
 
@@ -1039,22 +1253,30 @@ class WebGameUI {
         <thead><tr><th>排名</th><th>玩家</th><th>总积分</th><th>胡牌次数</th></tr></thead>
         <tbody>
           ${ranked
-            .map(
-              (p, i) => `<tr>
+            .map((p, i) => {
+              const tag = p.isHuman ? '（你）' : ` [${this.game.getAiPersonality(p.playerId).badge}]`;
+              return `<tr>
                 <td>#${i + 1}</td>
-                <td>玩家 ${p.playerId}${p.isHuman ? '（你）' : ''}</td>
+                <td>玩家 ${p.playerId}${tag}</td>
                 <td class="${p.totalScore > 0 ? 'score-pos' : p.totalScore < 0 ? 'score-neg' : ''}">${p.totalScore}</td>
                 <td>${p.winCount}</td>
-              </tr>`
-            )
+              </tr>`;
+            })
             .join('')}
         </tbody>
       </table>
     `;
     this.el.summaryFooter.innerHTML = `
+      <button id="btn-final-training" class="pill-btn" style="color:var(--gold);">残局/错题</button>
       <button id="btn-final-setup" class="pill-btn">修改设置</button>
       <button id="btn-final-again" class="pill-btn accent">再来一轮</button>
     `;
+    document.getElementById('btn-final-training').onclick = () => {
+      this.el.modalSummary.classList.add('hidden');
+      this.trainingStudio.open({
+        initialTab: this.mistakeBook.pendingCount() > 0 ? 'mistakes' : 'puzzles',
+      });
+    };
     document.getElementById('btn-final-setup').onclick = () => {
       this.el.modalSummary.classList.add('hidden');
       this._openSetupModal(false);
@@ -1080,6 +1302,7 @@ class WebGameUI {
     this.el.coachFullDetails.textContent = '等待操作...';
     this.el.coachReviewCount.textContent = '0';
     this.el.coachReviews.innerHTML = '<div style="font-size:12px; color:var(--muted);">本局尚无点评。</div>';
+    this._updateToolbarState();
   }
 
   _refreshCoachViews() {
@@ -1104,23 +1327,25 @@ class WebGameUI {
     }
   }
 
-  _addCoachReview(action, review, coach, mode) {
-    this.coachReviews.push({ action, review, coach, mode });
-    this.el.coachTitle.textContent = `本次${action}点评`;
-    this.el.coachDetail.textContent = review;
+  _addCoachReview(entry) {
+    const rec = { step: this.coachReviews.length + 1, ...entry };
+    this.coachReviews.push(rec);
+    this.el.coachTitle.textContent = `本次${rec.action}点评`;
+    this.el.coachDetail.textContent = rec.review;
     this.el.coachReviewCount.textContent = String(this.coachReviews.length);
+    this._updateToolbarState();
 
     this.el.coachReviews.innerHTML = '';
     for (let i = this.coachReviews.length - 1; i >= 0; i--) {
-      const rec = this.coachReviews[i];
+      const item = this.coachReviews[i];
       const detailsEl = document.createElement('details');
       detailsEl.className = 'review-item';
       const sum = document.createElement('summary');
-      sum.textContent = `#${i + 1} ${rec.action} · ${rec.review}`;
+      sum.textContent = `#${item.step} ${item.action} ${item.correct ? '✓' : '✗'} · ${item.review}`;
       const pre = document.createElement('pre');
       pre.className = 'coach-detail-pre';
       pre.style.marginTop = '6px';
-      pre.textContent = rec.coach.details(rec.mode);
+      pre.textContent = item.coach.details(item.mode);
       detailsEl.append(sum, pre);
       this.el.coachReviews.append(detailsEl);
     }
@@ -1174,6 +1399,7 @@ class WebGameUI {
   render() {
     this._syncColumns();
     this._refreshBottomStats();
+    this._syncCardCounter();
     this.renderer.render({
       game: this.game,
       humanPlayer: this.humanPlayer,
@@ -1234,7 +1460,7 @@ class WebGameUI {
           }
         });
       } catch {
-        // file:// 或非 HTTPS 环境下忽略
+        // ignore
       }
     });
   }

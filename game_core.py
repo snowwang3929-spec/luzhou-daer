@@ -19,7 +19,7 @@ import sys
 
 from card import generate_deck
 from player import Player
-from ai import AI, PublicState
+from ai import AI, AI_PERSONALITIES, PublicState, resolve_personality
 import rules
 
 
@@ -28,7 +28,7 @@ def _is_windows_console():
 
 
 class GameCore:
-    def __init__(self, human_id=1, total_rounds=1, ui=None, ai_strategies=None):
+    def __init__(self, human_id=1, total_rounds=1, ui=None, ai_strategies=None, ai_personalities=None):
         self.human_id = human_id
         self.total_rounds = total_rounds
         self.players = [Player(1, is_human=(human_id == 1)),
@@ -46,6 +46,13 @@ class GameCore:
         self.ai_strategies = dict(ai_strategies or {})  # 各座位 counting/legacy，用于自动对战比较
         if any(strategy not in ("counting", "legacy") for strategy in self.ai_strategies.values()):
             raise ValueError("未知 AI 策略")
+        self.ai_personalities = {}
+        for seat, profile in (ai_personalities or {}).items():
+            self.ai_personalities[seat] = resolve_personality(profile).key
+
+    def get_ai_personality(self, player_id):
+        """返回指定座位的离线 AI 性格配置（默认均衡国手）。"""
+        return resolve_personality(self.ai_personalities.get(player_id, "balanced"))
 
     # ================= 每局初始化 =================
     def start_new_round(self):
@@ -66,6 +73,12 @@ class GameCore:
 
         self.log(f"\n{'='*50}")
         self.log(f"   第 {self.round_no} 局 开始  (庄家: 玩家 {self.dealer_index + 1})")
+        ai_tags = [
+            f"玩家{p.player_id}[{self.get_ai_personality(p.player_id).name}]"
+            for p in self.players if not p.is_human
+        ]
+        if ai_tags:
+            self.log("   对手牌风: " + " · ".join(ai_tags))
         self.log(f"{'='*50}")
 
         for p in self.players:
@@ -152,7 +165,8 @@ class GameCore:
                         self.log(f"  💣 玩家 {p.player_id} 爆牌! 之后只能胡或招, 档位+1!")
                         self._present_action("baopai", p)
                 else:
-                    if AI.want_baopai(p, self._ai_public_state(p)):
+                    if AI.want_baopai(p, self._ai_public_state(p),
+                                      personality=self.get_ai_personality(p.player_id)):
                         p.baopai = True
                         self.log(f"  💣 AI 玩家 {p.player_id} 爆牌! 档位+1!")
                         self._present_action("baopai", p)
@@ -301,13 +315,18 @@ class GameCore:
 
     # ================= 打牌 =================
     def _choose_ai_chi(self, player, target_card, chi_plans):
-        """AI 吃牌决策: counting 策略使用数牌与组合评估，legacy 沿用原策略。"""
+        """AI 吃牌决策: counting 策略使用数牌与性格评估，legacy 沿用原策略。"""
         if self.ai_strategies.get(player.player_id, "counting") == "legacy":
             if AI.want_chi(player):
                 return AI.choose_chi_plan(chi_plans, target_card)
             return None
-        return AI.choose_chi_with_state(player, target_card, chi_plans,
-                                        self._ai_public_state(player, visible_card=target_card))
+        return AI.choose_chi_with_state(
+            player,
+            target_card,
+            chi_plans,
+            self._ai_public_state(player, visible_card=target_card),
+            personality=self.get_ai_personality(player.player_id),
+        )
 
     def _do_discard(self, player):
         if not player.raw_cards:
@@ -316,7 +335,11 @@ class GameCore:
             return self._ask_discard(player)
         if self.ai_strategies.get(player.player_id, "counting") == "legacy":
             return player.discard_worst_card()
-        return AI.choose_discard(player, self._ai_public_state(player))
+        return AI.choose_discard(
+            player,
+            self._ai_public_state(player),
+            personality=self.get_ai_personality(player.player_id),
+        )
 
     def _ai_public_state(self, player, *, visible_card=None):
         """只汇总自己的手牌和已公开的牌，不读取对手手牌或底牌顺序。"""
@@ -692,6 +715,7 @@ class GameCore:
                         "hands": {p.player_id: list(p.raw_cards) for p in self.players},
                         "publics": {p.player_id: [list(g) for g in p.public_cards] for p in self.players},
                         "scores": [{"player_id": p.player_id, "is_human": p.is_human,
+                                    "personality_badge": "" if p.is_human else self.get_ai_personality(p.player_id).badge,
                                     "round_score": p.total_score - previous_scores[p.player_id],
                                     "total_score": p.total_score, "win_count": p.win_count}
                                    for p in self.players],

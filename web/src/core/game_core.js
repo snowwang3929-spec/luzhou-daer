@@ -4,7 +4,7 @@
 
 import { generateDeck } from './card.js';
 import { Player } from './player.js';
-import { AI, PublicState } from './ai.js';
+import { AI, AI_PERSONALITIES, PublicState, resolvePersonality } from './ai.js';
 import { TIER_TO_POINTS, getRedBonus } from './rules.js';
 
 export class GameAborted extends Error {
@@ -32,12 +32,28 @@ export function shuffleArray(arr, rng = Math.random) {
   return arr;
 }
 
+export function assignAiPersonalities(humanId, preset = 'random', rng = Math.random) {
+  const seats = [1, 2, 3].filter((s) => s !== humanId);
+  const result = {};
+  if (preset === 'random') {
+    const keys = shuffleArray(Object.keys(AI_PERSONALITIES), rng);
+    seats.forEach((seat, idx) => {
+      result[seat] = keys[idx % keys.length];
+    });
+  } else {
+    const resolved = resolvePersonality(preset).key;
+    for (const seat of seats) result[seat] = resolved;
+  }
+  return result;
+}
+
 export class GameCore {
   constructor({
     humanId = 1,
     totalRounds = 3,
     ui = null,
     aiStrategies = null,
+    aiPersonalities = null,
     rng = Math.random,
     deckFactory = generateDeck,
   } = {}) {
@@ -65,6 +81,14 @@ export class GameCore {
         throw new Error(`未知 AI 策略: ${strategy}`);
       }
     }
+    this.aiPersonalities = {};
+    for (const [seat, profile] of Object.entries(aiPersonalities || {})) {
+      this.aiPersonalities[Number(seat)] = resolvePersonality(profile).key;
+    }
+  }
+
+  getAiPersonality(playerId) {
+    return resolvePersonality(this.aiPersonalities[playerId] || 'balanced');
   }
 
   // ================= 每局初始化 =================
@@ -85,6 +109,12 @@ export class GameCore {
 
     await this._presentAction('new_round');
     this.log(`=== 第 ${this.roundNo} 局开始（庄家：玩家 ${this.dealerIndex + 1}）===`);
+    const aiTags = this.players
+      .filter((p) => !p.isHuman)
+      .map((p) => `玩家${p.playerId}[${this.getAiPersonality(p.playerId).name}]`);
+    if (aiTags.length > 0) {
+      this.log(`对手牌风：${aiTags.join(' · ')}`);
+    }
 
     for (const p of this.players) {
       p.sortHand();
@@ -166,7 +196,7 @@ export class GameCore {
             await this._presentAction('baopai', p);
           }
         } else {
-          if (AI.wantBaopai(p, this._aiPublicState(p))) {
+          if (AI.wantBaopai(p, this._aiPublicState(p), this.getAiPersonality(p.playerId))) {
             p.baopai = true;
             this.log(`💣 AI 玩家 ${p.playerId} 爆牌！档位 +1！`);
             await this._presentAction('baopai', p);
@@ -316,7 +346,8 @@ export class GameCore {
       player,
       targetCard,
       chiPlans,
-      this._aiPublicState(player, targetCard)
+      this._aiPublicState(player, targetCard),
+      this.getAiPersonality(player.playerId)
     );
   }
 
@@ -328,7 +359,11 @@ export class GameCore {
     if ((this.aiStrategies[player.playerId] || 'counting') === 'legacy') {
       return player.discardWorstCard();
     }
-    return AI.chooseDiscard(player, this._aiPublicState(player));
+    return AI.chooseDiscard(
+      player,
+      this._aiPublicState(player),
+      this.getAiPersonality(player.playerId)
+    );
   }
 
   _aiPublicState(player, visibleCard = null) {
@@ -625,6 +660,7 @@ export class GameCore {
           scores: this.players.map((p) => ({
             playerId: p.playerId,
             isHuman: p.isHuman,
+            personalityBadge: p.isHuman ? '' : this.getAiPersonality(p.playerId).badge,
             roundScore: p.totalScore - prevScores[p.playerId],
             totalScore: p.totalScore,
             winCount: p.winCount,

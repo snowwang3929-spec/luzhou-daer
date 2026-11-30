@@ -6,7 +6,7 @@
 #   - 底部居中「底对齐竖列叠牌」，叠 4 张也完整露字、永不滚轮
 #   - 向上拖出牌桌即可出牌（同时支持单击选中 + 再点/回车防误触出牌）
 #   - 上家/下家副露与我的副露采用紧凑竖列小牌，废牌分置顶部托盘与右下角
-#   - AI 教官与牌局日志收纳为独立可最小化小窗，绝不遮挡牌桌
+#   - 对局过程静默记录全部牌面，局后可一键打开「可视化复盘仪」按步回看与重推演
 # ==========================================
 
 from collections import Counter
@@ -18,6 +18,7 @@ from tkinter import messagebox
 from card import Card
 from coach import BaopaiCoach, ChiCoach, DiscardCoach, MODES, face
 import rules
+from training import MistakeBook, _snapshot_from_player
 from ui_dialogs import (
     CARD_FONT,
     COLORS,
@@ -31,6 +32,9 @@ from ui_dialogs import (
     show_round_summary_dialog,
     show_setup_dialog,
 )
+from ui_counter import CardCounterWindow, compute_card_counter_state
+from ui_review import open_review_studio
+from ui_training import open_training_studio
 
 
 class GameClosed(Exception):
@@ -40,7 +44,7 @@ class GameClosed(Exception):
 class GameUI:
     """tkinter 沉浸式牌桌界面，实现 GameCore 需要的全部交互接口。"""
 
-    def __init__(self, root, game, coach_enabled=True, sound_enabled=True):
+    def __init__(self, root, game, coach_enabled=False, sound_enabled=True):
         self.root = root
         self.game = game
         self.root.title("泸州大贰 (老八开)")
@@ -93,7 +97,7 @@ class GameUI:
         self._stamp = None             # (text, color, side)  side: left/right/bottom/center
         self._prompt_text = ""
 
-        # 教官与日志独立小窗
+        # 局后可视化复盘、错题训练室与日志窗口
         self._chi_coach = None
         self._baopai_coach = None
         self._chi_option_widgets = []
@@ -101,13 +105,14 @@ class GameUI:
         self._coach_active = False
         self._coach_faces = set()
         self._coach_reviews = []
-        self._coach_dialog = None
-        self._coach_window = None
+        self._review_studio = None
+        self._counter_window = None
         self._log_window = None
         self._log_lines = []
         self._round_dialog = None
+        self._mistake_book = MistakeBook()
+        self._training_studio = None
         self._coach_enabled = bool(coach_enabled)
-        self._coach_enabled_var = tk.BooleanVar(master=self.root, value=self._coach_enabled)
         self._sound_enabled = bool(sound_enabled)
         self.coach_mode = tk.StringVar(value="平衡")
         self.event_delay = tk.DoubleVar(value=1.0)
@@ -148,8 +153,7 @@ class GameUI:
         self._update_seat_indices()
         if coach_enabled is not None:
             self._coach_enabled = bool(coach_enabled)
-            self._coach_enabled_var.set(self._coach_enabled)
-            self._apply_coach_visibility()
+            self._update_toggle_buttons()
         if sound_enabled is not None:
             self._sound_enabled = bool(sound_enabled)
             self._update_toggle_buttons()
@@ -221,7 +225,9 @@ class GameUI:
 
         pill("智能理牌", self.auto_sort_hand)
         pill("全展开", self.unstack_hand)
-        self.btn_coach_toggle = pill("AI 教官", self._toggle_coach_window, fg=COLORS["teal"])
+        self.btn_training = pill("残局/错题", self._open_training_studio, fg=COLORS["gold"])
+        self.btn_review = pill("本局复盘", self._show_coach_details, fg=COLORS["teal"])
+        self.btn_counter_toggle = pill("记牌器", self._toggle_card_counter, fg=COLORS["muted"])
         self.btn_log_toggle = pill("日志", self._toggle_log_window, fg=COLORS["muted"])
         self.btn_sound_toggle = pill("音效：开", self._toggle_sound)
 
@@ -234,8 +240,7 @@ class GameUI:
 
         pill("退出", self._quit_game, fg="white", bg=COLORS["danger"])
 
-        # 独立 AI 教官小窗与日志小窗（默认收起不占主界面）
-        self._build_coach_window()
+        # 牌局日志小窗（默认收起不占主界面）
         self._build_log_window()
         self._update_toggle_buttons()
 
@@ -245,7 +250,7 @@ class GameUI:
         self.root.bind("<Escape>", self._on_key_escape)
 
     def _on_key_confirm(self, event):
-        if not self._waiting or self._round_dialog is not None or self._coach_dialog is not None:
+        if not self._waiting or self._round_dialog is not None:
             return
         if self._discard_mode and self._selected_card_idx is not None:
             if 0 <= self._selected_card_idx < len(self._hand_cards):
@@ -257,7 +262,7 @@ class GameUI:
                 return
 
     def _on_key_escape(self, event):
-        if not self._waiting or self._round_dialog is not None or self._coach_dialog is not None:
+        if not self._waiting or self._round_dialog is not None:
             return
         if self._discard_mode and self._selected_card_idx is not None:
             self._selected_card_idx = None
@@ -269,22 +274,34 @@ class GameUI:
         if self._chi_coach is not None and self._chi_coach.options:
             self._finish_wait(self._chi_coach.options[0])
 
-    # ================= 独立小窗：AI 教官 & 牌局日志 =================
-    def _coach_window_visible(self):
-        return (self._coach_window is not None
-                and self._coach_window.winfo_exists()
-                and self._coach_window.state() == "normal")
-
+    # ================= 局后复盘、训练室与日志窗口 =================
     def _log_window_visible(self):
         return (self._log_window is not None
                 and self._log_window.winfo_exists()
                 and self._log_window.state() == "normal")
 
+    def _card_counter_visible(self):
+        return self._counter_window is not None and self._counter_window.is_visible()
+
     def _update_toggle_buttons(self):
-        win_open = self._coach_window_visible()
-        self.btn_coach_toggle.configure(
-            text="教官(收起)" if win_open else "AI 教官",
-            fg=COLORS["teal"] if (win_open or self._coach_enabled) else COLORS["muted"],
+        total_steps = len(self._coach_reviews)
+        err_steps = sum(1 for r in self._coach_reviews if not r.get("correct", True))
+        if err_steps:
+            self.btn_review.configure(text=f"本局复盘(❗{err_steps})", fg="#ff9b8f")
+        elif total_steps:
+            self.btn_review.configure(text=f"本局复盘({total_steps})", fg=COLORS["teal"])
+        else:
+            self.btn_review.configure(text="本局复盘", fg=COLORS["teal"])
+
+        pending = self._mistake_book.pending_count()
+        self.btn_training.configure(
+            text=f"残局/错题({pending})" if pending else "残局/错题",
+            fg=COLORS["gold"] if pending else COLORS["text"],
+        )
+        counter_on = self._card_counter_visible()
+        self.btn_counter_toggle.configure(
+            text="记牌器(开)" if counter_on else "记牌器",
+            fg=COLORS["gold"] if counter_on else COLORS["muted"],
         )
         self.btn_log_toggle.configure(
             text="日志(开)" if self._log_window_visible() else "日志",
@@ -295,39 +312,61 @@ class GameUI:
             fg=COLORS["text"] if self._sound_enabled else COLORS["muted"],
         )
 
-    def _toggle_coach_window(self):
-        if self._coach_window is None or not self._coach_window.winfo_exists():
-            self._build_coach_window()
-        if self._coach_window_visible():
-            self._hide_coach_window()
+    def _toggle_card_counter(self):
+        if self._counter_window is None or not self._counter_window.win.winfo_exists():
+            self._counter_window = CardCounterWindow(
+                self.root, on_visibility_change=self._update_toggle_buttons
+            )
+        if self._counter_window.is_visible():
+            self._counter_window.hide()
         else:
-            self._coach_window.deiconify()
-            self._coach_window.lift()
-            self._update_toggle_buttons()
-
-    def _hide_coach_window(self):
-        if self._coach_window is not None and self._coach_window.winfo_exists():
-            self._coach_window.withdraw()
+            self._sync_card_counter(force=True)
+            self._counter_window.show()
         self._update_toggle_buttons()
+
+    def _sync_card_counter(self, force=False):
+        if self._counter_window is None or not self._counter_window.win.winfo_exists():
+            return
+        if not force and not self._counter_window.is_visible():
+            return
+        active_card = None
+        if self._last_action and self._last_action[0] in ("draw", "discard"):
+            active_card = self._last_action[2]
+        state = compute_card_counter_state(self.game, self._human_player, active_card=active_card)
+        self._counter_window.update_state(state)
+
+    def _open_training_studio(self, initial_tab=None, custom_puzzle=None):
+        if self._training_studio is not None and self._training_studio.win.winfo_exists():
+            if custom_puzzle is not None:
+                self._training_studio.load_custom_puzzle(custom_puzzle)
+            else:
+                self._training_studio.win.deiconify()
+                self._training_studio.win.lift()
+            return
+        tab = initial_tab or ("mistakes" if self._mistake_book.pending_count() else "puzzles")
+
+        def on_close():
+            self._training_studio = None
+            if not self._closed:
+                self._mistake_book.load()
+                self._update_toggle_buttons()
+
+        self._training_studio = open_training_studio(
+            self.root,
+            mistake_book=self._mistake_book,
+            initial_tab=tab,
+            sound_enabled=self._sound_enabled,
+            on_close=on_close,
+            custom_puzzle=custom_puzzle,
+        )
 
     def _toggle_coach(self):
+        """开关实战中的牌面推荐边框提示（不影响局后自动复盘记录）。"""
         self._coach_enabled = not self._coach_enabled
-        self._coach_enabled_var.set(self._coach_enabled)
-        self._apply_coach_visibility()
-        self._update_toggle_buttons()
-        self._redraw_table()
-
-    def _on_coach_enabled_checkbox(self):
-        self._coach_enabled = bool(self._coach_enabled_var.get())
         self._update_toggle_buttons()
         self._redraw_table()
         if self._chi_coach is not None:
             self._update_chi_comparison()
-
-    def _apply_coach_visibility(self):
-        if not self._coach_enabled and self._coach_window is not None and self._coach_window.winfo_exists():
-            self._coach_window.withdraw()
-        self._update_toggle_buttons()
 
     def _toggle_log_window(self):
         if self._log_window is None or not self._log_window.winfo_exists():
@@ -343,58 +382,6 @@ class GameUI:
     def _toggle_sound(self):
         self._sound_enabled = not self._sound_enabled
         self._update_toggle_buttons()
-
-    def _build_coach_window(self):
-        win = tk.Toplevel(self.root)
-        self._coach_window = win
-        win.title("AI 教官 · 独立小窗")
-        win.configure(bg=COLORS["panel"])
-        win.geometry("460x240+32+32")
-        win.minsize(380, 200)
-        win.withdraw()
-        win.protocol("WM_DELETE_WINDOW", self._hide_coach_window)
-        win.bind("<Unmap>", lambda event: self.root.after_idle(self._update_toggle_buttons))
-        win.bind("<Map>", lambda event: self.root.after_idle(self._update_toggle_buttons))
-
-        panel = tk.Frame(win, bg=COLORS["panel"], padx=14, pady=12)
-        panel.pack(fill="both", expand=True)
-
-        top = tk.Frame(panel, bg=COLORS["panel"])
-        top.pack(fill="x")
-        self.coach_title_var = tk.StringVar(value="轮到你吃牌、出牌或爆牌时，我会给出建议")
-        tk.Label(top, textvariable=self.coach_title_var, bg=COLORS["panel"], fg=COLORS["teal"],
-                 font=("微软雅黑", 10, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
-        tk.Button(top, text="最小化", command=win.iconify,
-                  bg=COLORS["panel_deep"], fg=COLORS["muted"], relief="flat", padx=8,
-                  font=("微软雅黑", 9), cursor="hand2").pack(side="right", padx=(4, 0))
-        tk.Button(top, text="分析 / 复盘", command=self._show_coach_details,
-                  bg=COLORS["felt"], fg=COLORS["text"], relief="flat", padx=8,
-                  font=("微软雅黑", 9), cursor="hand2").pack(side="right")
-
-        modes = tk.Frame(panel, bg=COLORS["panel"])
-        modes.pack(fill="x", pady=(8, 6))
-        tk.Label(modes, text="目标", bg=COLORS["panel"], fg=COLORS["muted"],
-                 font=("微软雅黑", 9)).pack(side="left")
-        for mode in MODES:
-            tk.Radiobutton(modes, text=mode, value=mode, variable=self.coach_mode,
-                           command=self._change_coach_mode, bg=COLORS["panel"], fg=COLORS["text"],
-                           selectcolor=COLORS["panel_deep"], activebackground=COLORS["panel"],
-                           activeforeground=COLORS["teal"], font=("微软雅黑", 9)).pack(side="left", padx=4)
-        tk.Checkbutton(modes, text="标出推荐牌", variable=self._coach_enabled_var,
-                       command=self._on_coach_enabled_checkbox, bg=COLORS["panel"],
-                       fg=COLORS["text"], selectcolor=COLORS["panel_deep"],
-                       activebackground=COLORS["panel"], activeforeground=COLORS["teal"],
-                       font=("微软雅黑", 9)).pack(side="right")
-
-        self.coach_wait_var = tk.StringVar(value="你自己选牌出牌；开启推荐时青色边框标出建议牌。")
-        tk.Label(panel, textvariable=self.coach_wait_var, bg=COLORS["panel_deep"], fg=COLORS["text"],
-                 font=("微软雅黑", 9), wraplength=420, justify="left", anchor="nw",
-                 padx=10, pady=8, height=3).pack(fill="x", pady=(0, 6))
-
-        self.coach_review_var = tk.StringVar(value="未见牌可能在底牌或对手手中。可最小化或拖到角落。")
-        tk.Label(panel, textvariable=self.coach_review_var, bg=COLORS["panel"], fg=COLORS["muted"],
-                 font=("微软雅黑", 9), wraplength=420, justify="left", anchor="nw",
-                 height=2).pack(fill="x")
 
     def _build_log_window(self):
         win = tk.Toplevel(self.root)
@@ -427,73 +414,56 @@ class GameUI:
             self._update_chi_comparison()
         elif self._coach_active and self._coach is not None:
             mode = self.coach_mode.get()
-            title, detail = self._coach.summary(mode)
-            self.coach_title_var.set(title)
-            self.coach_wait_var.set(detail)
             self._coach_faces = self._coach.recommended_faces(mode)
             self._redraw_table()
 
     def _show_coach_details(self):
-        if self._coach_dialog is not None and self._coach_dialog.winfo_exists():
-            self._coach_dialog.lift()
-            return
-        parent = self._round_dialog or self.root
-        dialog = tk.Toplevel(parent)
-        self._coach_dialog = dialog
-        dialog.title("AI 教官 · 分析与本局复盘")
-        dialog.geometry("760x560")
-        dialog.minsize(520, 360)
-        dialog.transient(parent)
-        dialog.configure(bg=COLORS["panel"])
-        text = tk.Text(dialog, bg=COLORS["panel_deep"], fg=COLORS["text"],
-                       font=("微软雅黑", 11), wrap="word", bd=0, padx=16, pady=14)
-        scroll = tk.Scrollbar(dialog, command=text.yview)
-        scroll.pack(side="right", fill="y")
-        text.pack(fill="both", expand=True)
-        text.configure(yscrollcommand=scroll.set)
-        content = ["建议仅使用当时你能看到的牌；点评不根据后来摸出的牌改变。\n"]
-        if self._baopai_coach is not None:
-            content.append(self._baopai_coach.details())
-        elif self._chi_coach is not None:
-            content.append(self._chi_coach.details(self.coach_mode.get()))
-        elif self._coach_active and self._coach is not None:
-            content.append(self._coach.details(self.coach_mode.get()))
-        else:
-            content.append("轮到你吃牌、出牌或爆牌时会显示新的分析。")
-        if self._coach_reviews:
-            content.append("\n──────── 本局复盘 ────────")
-            for number, record in reversed(list(enumerate(self._coach_reviews, start=1))):
-                content.extend([f"\n第 {number} 个决定 · {record['action']}\n{record['review']}",
-                                record["coach"].details(record["mode"])])
-        else:
-            content.append("\n本局尚无点评。")
-        text.insert("1.0", "\n".join(content))
-        text.configure(state="disabled")
+        """打开可视化局后复盘仪（可放大/全屏，按时间轴还原牌面、对比Top-3、配大贰口诀与重推演）。"""
+        if self._review_studio is not None and self._review_studio.win.winfo_exists():
+            self._review_studio.close()
 
-        def close():
-            self._coach_dialog = None
-            dialog.destroy()
-            if self._round_dialog is not None and self._round_dialog.winfo_exists():
-                self._round_dialog.grab_set()
+        # 若结算弹窗正处于 grab 状态，先临时释放让复盘窗口自由交互，关闭复盘后再恢复
+        had_round_grab = False
+        if self._round_dialog is not None and self._round_dialog.winfo_exists():
+            try:
+                self._round_dialog.grab_release()
+                had_round_grab = True
+            except tk.TclError:
+                pass
 
-        dialog.protocol("WM_DELETE_WINDOW", close)
-        tk.Button(dialog, text="返回牌桌", command=close, bg=COLORS["accent"],
-                  fg=COLORS["ink"], relief="flat", font=("微软雅黑", 10, "bold"), pady=6,
-                  cursor="hand2").pack(fill="x")
-        dialog.grab_set()
+        def on_close():
+            self._review_studio = None
+            if not self._closed:
+                self._mistake_book.load()
+                self._update_toggle_buttons()
+                if had_round_grab and self._round_dialog is not None and self._round_dialog.winfo_exists():
+                    try:
+                        self._round_dialog.grab_set()
+                        self._round_dialog.lift()
+                    except tk.TclError:
+                        pass
+
+        self._review_studio = open_review_studio(
+            self.root,
+            records=self._coach_reviews,
+            mistake_book=self._mistake_book,
+            initial_mode=self.coach_mode.get(),
+            sound_enabled=self._sound_enabled,
+            on_replay_step=lambda puzzle: self._open_training_studio(initial_tab="puzzles", custom_puzzle=puzzle),
+            on_close=on_close,
+        )
+        return self._review_studio
 
     def _reset_coach(self):
-        if self._coach_dialog is not None and self._coach_dialog.winfo_exists():
-            self._coach_dialog.destroy()
-        self._coach_dialog = None
+        if self._review_studio is not None and self._review_studio.win.winfo_exists():
+            self._review_studio.close()
+        self._review_studio = None
         self._coach = None
         self._baopai_coach = None
         self._coach_active = False
         self._coach_faces = set()
         self._coach_reviews.clear()
-        self.coach_title_var.set("轮到你吃牌、出牌或爆牌时，我会给出建议")
-        self.coach_wait_var.set("你自己选牌出牌；开启推荐时青色边框标出建议牌。")
-        self.coach_review_var.set("未见牌可能在底牌或对手手中。可最小化或拖到角落。")
+        self._update_toggle_buttons()
 
     # ================= 智能理牌（仿参考图底对齐竖列） =================
     def _build_default_columns(self, cards):
@@ -751,7 +721,7 @@ class GameUI:
 
     def _draw_ai_seat(self, c, player, side, W, table_top):
         is_left = (side == "left")
-        box_w, box_h = 104, 82
+        box_w, box_h = 114, 96
         x = 34 if is_left else W - 34 - box_w
         y = table_top + 28
         active = (player.player_id == self._active_player_id)
@@ -764,17 +734,30 @@ class GameUI:
                           width=3 if active else 1)
         # 头像圆徽章
         ax = x + box_w / 2
-        ay = y + 23
-        c.create_oval(ax - 16, ay - 16, ax + 16, ay + 16,
+        ay = y + 22
+        c.create_oval(ax - 15, ay - 15, ax + 15, ay + 15,
                       fill="#914452" if active else "#5c2731",
                       outline=COLORS["gold"] if active else "#a8707a", width=2)
         c.create_text(ax, ay, text=f"P{player.player_id}",
                       fill=COLORS["text"], font=("微软雅黑", 10, "bold"))
 
         role = "上家" if is_left else "下家"
-        c.create_text(ax, y + 48, text=f"{role} · 玩家{player.player_id}",
+        c.create_text(ax, y + 46, text=f"{role} · 玩家{player.player_id}",
                       fill=COLORS["text"], font=("微软雅黑", 8, "bold"))
-        c.create_text(ax, y + 66, text=f"{player.total_score:+d}点 · {len(player.raw_cards)}张",
+
+        # 离线性格徽章（展示该 AI 的实时牌风）
+        persona = self.game.get_ai_personality(player.player_id)
+        p_colors = {
+            "fast": COLORS["teal"],
+            "big": COLORS["gold"],
+            "stealth": "#d8a8f5",
+            "balanced": COLORS["muted"],
+        }
+        p_color = p_colors.get(persona.key, COLORS["muted"])
+        c.create_text(ax, y + 63, text=f"「{persona.name}」",
+                      fill=p_color, font=("微软雅黑", 8, "bold"))
+
+        c.create_text(ax, y + 81, text=f"{player.total_score:+d}点 · {len(player.raw_cards)}张",
                       fill=COLORS["gold"] if player.total_score > 0 else COLORS["muted"],
                       font=("微软雅黑", 8))
 
@@ -1392,6 +1375,7 @@ class GameUI:
         self.score_var.set(f"{human.total_score:+d} 点" if human.total_score else "0 点")
         self._refresh_hand_stats()
         self._redraw_table()
+        self._sync_card_counter()
         self.root.update_idletasks()
 
     def _refresh_hand_stats(self):
@@ -1533,10 +1517,20 @@ class GameUI:
         def proceed_next():
             self._showdown_var.set(True)
 
-        tk.Button(bar, text=f"结算明细 / 教官复盘（{len(self._coach_reviews)}）",
+        err_cnt = sum(1 for r in self._coach_reviews if not r.get("correct", True))
+        review_label = (
+            f"本局可视化复盘（{len(self._coach_reviews)}步 · ❗{err_cnt}分歧）"
+            if err_cnt else f"本局可视化复盘（{len(self._coach_reviews)}步）"
+        )
+        tk.Button(bar, text=review_label,
+                  command=self._show_coach_details, bg=COLORS["panel"], fg=COLORS["teal"],
+                  activebackground=COLORS["felt_light"], activeforeground=COLORS["gold"],
+                  relief="flat", padx=14, pady=6,
+                  font=("微软雅黑", 10, "bold"), cursor="hand2").pack(side="left", padx=(0, 8))
+        tk.Button(bar, text="结算明细",
                   command=open_details, bg=COLORS["accent"], fg=COLORS["ink"],
-                  activebackground=COLORS["gold"], relief="flat", padx=16, pady=6,
-                  font=("微软雅黑", 10, "bold"), cursor="hand2").pack(side="left", padx=(0, 10))
+                  activebackground=COLORS["gold"], relief="flat", padx=14, pady=6,
+                  font=("微软雅黑", 10, "bold"), cursor="hand2").pack(side="left", padx=(0, 8))
         next_label = "查看总成绩 (Enter)" if report["is_final"] else "开始下一局 (Enter)"
         tk.Button(bar, text=next_label, command=proceed_next,
                   bg=COLORS["jade"], fg="white", activebackground="#35cc9f",
@@ -1564,11 +1558,8 @@ class GameUI:
 
     def ask_baopai(self, player):
         public_state = self.game._ai_public_state(player)
+        snapshot = _snapshot_from_player(player, public_state, kind="baopai")
         coach = self._baopai_coach = BaopaiCoach(player, public_state)
-        title, detail = coach.summary()
-        self.coach_title_var.set(title)
-        self.coach_wait_var.set(detail)
-        self.coach_review_var.set("点“分析 / 复盘”可查看爆牌前后的档位与点数对比。")
         self.refresh()
         try:
             result = self._wait_for_result(
@@ -1582,9 +1573,19 @@ class GameUI:
         review = ("你选爆牌 · " if chose_baopai else "你选不爆牌 · ") + (
             "符合建议。" if chose_baopai == rec else ("建议爆牌可提高档位。" if rec else "不爆牌更稳妥。")
         )
-        self._coach_reviews.append({"action": "开局爆牌", "review": review, "coach": coach, "mode": self.coach_mode.get()})
-        self.coach_title_var.set("开局爆牌点评")
-        self.coach_wait_var.set(review)
+        self._coach_reviews.append({
+            "step": len(self._coach_reviews) + 1,
+            "action": "开局爆牌",
+            "kind": "baopai",
+            "label": "爆牌" if chose_baopai else "不爆牌",
+            "chosen": chose_baopai,
+            "correct": (chose_baopai == rec),
+            "review": review,
+            "coach": coach,
+            "mode": self.coach_mode.get(),
+            "snapshot": snapshot,
+        })
+        self._update_toggle_buttons()
         return chose_baopai
 
     def ask_hu_self(self, player):
@@ -1636,9 +1637,6 @@ class GameUI:
     def _update_chi_comparison(self):
         mode = self.coach_mode.get()
         best = self._chi_coach.recommendation(mode)
-        self.coach_title_var.set(f"建议{'选' if best.plan is not None else ''}{best.title} · {mode}")
-        self.coach_wait_var.set(best.summary(mode))
-        self.coach_review_var.set("牌桌中央可直接选择吃法或不吃。")
         for option, btn, preview in self._chi_option_widgets:
             recommended = self._coach_enabled and (option is best)
             bg = COLORS["gold"] if recommended else (COLORS["jade"] if option.plan is not None else "#4c3b3e")
@@ -1653,6 +1651,9 @@ class GameUI:
                              target)
         self.refresh(f"玩家 {player.player_id} 可以吃 {target} ({source})")
         public_state = self.game._ai_public_state(player, visible_card=target)
+        snapshot = _snapshot_from_player(
+            player, public_state, kind="chi", target_card=target, source=source
+        )
         coach = self._chi_coach = ChiCoach(player, target, chi_plans, public_state)
         try:
             self._build_chi_overlay()
@@ -1668,16 +1669,33 @@ class GameUI:
 
         mode = self.coach_mode.get()
         review = coach.review(chosen, mode)
-        self._coach_reviews.append({"action": "吃牌", "review": review, "coach": coach, "mode": mode})
-        self.coach_title_var.set("本次吃牌点评")
-        self.coach_wait_var.set(review)
-        self.coach_review_var.set("可在教官窗口点“分析 / 复盘”回看。")
+        best = coach.recommendation(mode)
+        self._coach_reviews.append({
+            "step": len(self._coach_reviews) + 1,
+            "action": "吃牌",
+            "kind": "chi",
+            "label": chosen.title,
+            "chosen": chosen,
+            "correct": (chosen.rating(mode) == best.rating(mode)),
+            "review": review,
+            "coach": coach,
+            "mode": mode,
+            "snapshot": snapshot,
+        })
+        recorded = self._mistake_book.record_chi_mistake(
+            player, target, chi_plans, public_state, coach, chosen, mode=mode, source=source
+        )
+        if recorded is not None:
+            self.append_log(f"📕 已收录至实战错题本：{recorded['title']}")
+        self._update_toggle_buttons()
         return chosen.plan
 
     def ask_discard(self, player):
         self._discard_mode = True
         self._selected_card_idx = None
-        self._coach = DiscardCoach(player, self.game._ai_public_state(player))
+        discard_public_state = self.game._ai_public_state(player)
+        snapshot = _snapshot_from_player(player, discard_public_state, kind="discard")
+        self._coach = DiscardCoach(player, discard_public_state)
         self._coach_active = True
         self._change_coach_mode()
         self.refresh()
@@ -1693,10 +1711,25 @@ class GameUI:
             card = result[1]
             mode = self.coach_mode.get()
             review = self._coach.review(card, mode)
-            self._coach_reviews.append({"action": "出牌", "review": review, "coach": self._coach, "mode": mode})
-            self.coach_title_var.set("本次出牌点评")
-            self.coach_wait_var.set(review)
-            self.coach_review_var.set("可在教官窗口点“分析 / 复盘”回看。")
+            is_correct = face(card) in self._coach.recommended_faces(mode)
+            self._coach_reviews.append({
+                "step": len(self._coach_reviews) + 1,
+                "action": "出牌",
+                "kind": "discard",
+                "label": f"打 {card.char}",
+                "chosen": card,
+                "correct": is_correct,
+                "review": review,
+                "coach": self._coach,
+                "mode": mode,
+                "snapshot": snapshot,
+            })
+            recorded = self._mistake_book.record_discard_mistake(
+                player, discard_public_state, self._coach, card, mode=mode
+            )
+            if recorded is not None:
+                self.append_log(f"📕 已收录至实战错题本：{recorded['title']}")
+            self._update_toggle_buttons()
             player.discard_card(card)
             self.refresh()
             return card
@@ -1716,7 +1749,14 @@ class GameUI:
                 except Exception:
                     pass
                 self._pause_after_id = None
-            for win in (self._coach_window, self._log_window):
+            extra_wins = [self._log_window]
+            if self._counter_window is not None:
+                extra_wins.append(self._counter_window.win)
+            if self._review_studio is not None:
+                extra_wins.append(self._review_studio.win)
+            if self._training_studio is not None:
+                extra_wins.append(self._training_studio.win)
+            for win in extra_wins:
                 if win is not None and win.winfo_exists():
                     try:
                         win.destroy()
@@ -1735,14 +1775,28 @@ class GameUI:
 
 
 def _build_game_from_config(cfg):
+    import random
+    from ai import AI_PERSONALITIES
     from game_core import GameCore
+
     strategy = cfg["ai_strategy"]
-    ai_strategies = {seat: strategy for seat in (1, 2, 3) if seat != cfg["human_id"]}
+    ai_seats = [seat for seat in (1, 2, 3) if seat != cfg["human_id"]]
+    ai_strategies = {seat: strategy for seat in ai_seats}
+
+    persona_choice = cfg.get("ai_personality", "random")
+    if persona_choice == "random":
+        pool = list(AI_PERSONALITIES.keys())
+        picked = random.sample(pool, k=min(len(ai_seats), len(pool)))
+        ai_personalities = dict(zip(ai_seats, picked))
+    else:
+        ai_personalities = {seat: persona_choice for seat in ai_seats}
+
     return GameCore(
         human_id=cfg["human_id"],
         total_rounds=cfg["total_rounds"],
         ui=None,
         ai_strategies=ai_strategies,
+        ai_personalities=ai_personalities,
     )
 
 
@@ -1751,7 +1805,8 @@ def run_gui(human_id=1, total_rounds=3, show_setup=False):
         "total_rounds": total_rounds,
         "human_id": human_id,
         "ai_strategy": "counting",
-        "coach_enabled": True,
+        "ai_personality": "random",
+        "coach_enabled": False,
         "sound_enabled": True,
     }
     root = tk.Tk()
